@@ -1,6 +1,10 @@
 // Runs a core linked with rl_host without a browser and reports what it did.
 //
 // usage: node headless.mjs <module.mjs> <game file> [--frames N] [--json <report.json>]
+//          [--system <file>]... [--option key=value]... [--short-lived-states]
+//
+// --system places a file in the core's system directory (a BIOS the core
+// needs); --option sets one of the core's options before the game loads.
 //
 // The run is scripted: the same buttons are pressed at the same frames every
 // time, so two runs must produce the same pictures, the same samples and the
@@ -14,7 +18,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const args = process.argv.slice(2)
-const positional = args.filter((a, i) => !a.startsWith('--') && !(args[i - 1] ?? '').startsWith('--'))
+const VALUED = new Set(['--frames', '--json', '--system', '--option'])
+const positional = args.filter((a, i) => !a.startsWith('--') && !VALUED.has(args[i - 1]))
+const every = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []))
 const option = (name, fallback) => {
   const at = args.indexOf(`--${name}`)
   return at >= 0 ? args[at + 1] : fallback
@@ -26,6 +32,8 @@ if (positional.length < 2) {
 const [modulePath, gamePath] = positional.map((p) => resolve(p))
 const FRAMES = Number(option('frames', '600'))
 const game = readFileSync(gamePath)
+const systemFiles = every('system').map((path) => [basename(path), readFileSync(resolve(path))])
+const coreOptions = every('option').map((pair) => pair.split('='))
 const { default: createCore } = await import(pathToFileURL(modulePath).href)
 
 /** The names of the environment requests, read from the API header itself. */
@@ -58,8 +66,12 @@ async function boot() {
   }
   core.FS.mkdirTree('/rl/system')
   core.FS.mkdirTree('/rl/save')
+  for (const [name, bytes] of systemFiles) core.FS.writeFile(`/rl/system/${name}`, bytes)
   core._rl_set_directories(core.stringToNewUTF8('/rl/system'), core.stringToNewUTF8('/rl/save'))
   if (!core._rl_init()) throw new Error('rl_init failed')
+  for (const [key, value] of coreOptions) {
+    if (!core._rl_set_option(core.stringToNewUTF8(key), core.stringToNewUTF8(value))) throw new Error(`option ${key} refused`)
+  }
   // The core says, per kind of file, whether it wants the bytes or the file.
   const path = `/rl/game/${basename(gamePath)}`
   const pathPointer = core.stringToNewUTF8(path)

@@ -159,3 +159,21 @@ test('two instances made with the same options object are two machines', async (
   assert.equal(one.frameCount, 2)
   assert.equal(two.frameCount, 0)
 })
+
+test('options given when an instance is made are the ones the core reads', async () => {
+  const plain = await boot()
+  // An option with a second value to choose, whatever the core is.
+  const choice = plain.options
+    .map((o) => ({ ...o, values: (o.spec ?? '').split('; ').slice(1).join('; ').split('|') }))
+    .find((o) => o.values.length > 1 && o.values[0] === o.value)
+  assert.ok(choice, 'the core declares no option with a second value')
+  const other = choice.values[1]
+  const set = await boot({ options: [[choice.key, other]] })
+  assert.equal(set.options.find((o) => o.key === choice.key).value, other)
+  // The instance made without it keeps the core's own value.
+  assert.equal(plain.options.find((o) => o.key === choice.key).value, choice.value)
+  // A key the core never declares is kept and stops nothing.
+  const stray = await boot({ options: [['rl_test_no_such_option', 'x']] })
+  stray.runFrame()
+  assert.equal(stray.frameCount, 1)
+})

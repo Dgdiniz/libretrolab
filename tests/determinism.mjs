@@ -2,7 +2,10 @@
 //
 // usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3]
 //          [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states]
-//          [--json <report.json>]
+//          [--system <file>]... [--option key=value]... [--json <report.json>]
+//
+// --system places a file in the core's system directory (a BIOS the core
+// needs); --option sets one of the core's options before the game loads.
 //
 // One instance runs straight through with the inputs of two players. A second
 // instance plays the same match the way rollback does: it does not know one
@@ -24,6 +27,12 @@
 // test must then fail: it is how to know that the game reacts to the late
 // player and that a wrong frame is caught.
 //
+// Every instance of a match starts from the state the first one had before
+// its first frame, as the two sides of a netplay session start from one
+// state sent across. The test says, apart, whether an instance started later
+// begins in that state by itself: a core that reads the computer's clock when
+// it starts does not.
+//
 // SPDX-License-Identifier: MIT
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -32,7 +41,9 @@ import { pathToFileURL } from 'node:url'
 import { HostedCore } from '../host/web/hosted-core.mjs'
 
 const args = process.argv.slice(2)
-const positional = args.filter((a, i) => !a.startsWith('--') && !(args[i - 1] ?? '').startsWith('--'))
+const VALUED = new Set(['--frames', '--seeds', '--max-lag', '--checkpoint', '--window', '--late-port', '--json', '--system', '--option'])
+const positional = args.filter((a, i) => !a.startsWith('--') && !VALUED.has(args[i - 1]))
+const every = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []))
 const option = (name, fallback) => {
   const at = args.indexOf(`--${name}`)
   return at >= 0 ? args[at + 1] : fallback
@@ -52,6 +63,8 @@ const SHORT_LIVED = !args.includes('--kept-states')
 const SABOTAGE = args.includes('--sabotage')
 
 const game = readFileSync(gamePath)
+const systemFiles = Object.fromEntries(every('system').map((path) => [basename(path), readFileSync(resolve(path))]))
+const coreOptions = every('option').map((pair) => pair.split('='))
 const { default: createModule } = await import(pathToFileURL(modulePath).href)
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
@@ -86,14 +99,26 @@ function inputsOf(next, frames) {
   return out
 }
 
-async function boot() {
+async function bootAlone() {
   const core = await HostedCore.create(createModule, {
     game: new Uint8Array(game),
     name: basename(gamePath),
+    files: systemFiles,
+    options: coreOptions,
     moduleOptions: { print: () => {}, printErr: () => {} },
   })
   // Rollback takes a state and loads it back within the run; a core is told so.
   core.setShortLivedStates(SHORT_LIVED)
+  return core
+}
+
+/** The state every instance starts from: the first instance's, before its first frame. */
+let start = null
+
+async function boot() {
+  const core = await bootAlone()
+  if (!start) start = core.saveState()
+  else if (!core.loadState(start)) throw new Error('the core refused the starting state')
   return core
 }
 
@@ -304,6 +329,7 @@ async function factoryReset() {
 
 const probe = await boot()
 const info = probe.info
+const startedAt = Date.now()
 console.log(`${info.library} ${info.version}  ${info.fps.toFixed(4)} fps  (states: ${SHORT_LIVED ? 'short-lived' : 'kept'})`)
 console.log(`${FRAMES} frames a match, the player on port ${LATE_PORT} up to ${MAX_LAG} frames late, a checkpoint every ${CHECKPOINT} frames, ${WINDOW} frames compared after each`)
 
@@ -329,11 +355,17 @@ console.log(
   + `a rollback of seven frames ${measured.rollbackOfSevenMs.toFixed(2)} ms`,
 )
 const reset = await factoryReset()
+
+// An instance started now, some seconds after the first: the same start by itself?
+while (Date.now() - startedAt < 2100) await new Promise((done) => setTimeout(done, 100))
+const late = await bootAlone()
+const startsAlike = digest(late.saveState()) === digest(start)
+console.log(`start: an instance started later ${startsAlike ? 'begins in the same state by itself' : 'does NOT begin in the same state by itself: a session has to send one side\'s state to the other'}`)
 const says = (value) => (value === null ? 'the core refused the game' : value ? 'the same machine as a fresh instance' : 'NOT the machine a fresh instance has')
 console.log(`reset: the core's reset gives ${says(reset.reset)}; the game taken out and put back gives ${says(reset.gameReloaded)}`)
 
 const jsonPath = option('json', null)
 if (jsonPath) {
-  writeFileSync(resolve(jsonPath), `${JSON.stringify({ info, frames: FRAMES, maxLag: MAX_LAG, checkpoint: CHECKPOINT, window: WINDOW, latePort: LATE_PORT, shortLived: SHORT_LIVED, matches, costs: measured, reset }, null, 2)}\n`)
+  writeFileSync(resolve(jsonPath), `${JSON.stringify({ info, frames: FRAMES, maxLag: MAX_LAG, checkpoint: CHECKPOINT, window: WINDOW, latePort: LATE_PORT, shortLived: SHORT_LIVED, matches, costs: measured, reset, startsAlike }, null, 2)}\n`)
 }
 process.exit(failed ? 1 : 0)

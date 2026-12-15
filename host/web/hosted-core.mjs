@@ -19,17 +19,20 @@ const AUDIO_QUEUE_SAMPLES = 65536
 export class HostedCore {
   /**
    * @param {(options?: object) => Promise<object>} createModule the module's factory
-   * @param {{ game: Uint8Array, name: string, files?: Record<string, Uint8Array>, siblings?: Record<string, Uint8Array>, moduleOptions?: object }} input
+   * @param {{ game: Uint8Array, name: string, files?: Record<string, Uint8Array>, siblings?: Record<string, Uint8Array>, options?: Array<[string, string]>, moduleOptions?: object }} input
    *   `name` is the game's file name (the core reads its extension); `files`
    *   are placed in the system directory before the core starts (a BIOS);
-   *   `siblings` are placed beside the game (the tracks a cue sheet names).
+   *   `siblings` are placed beside the game (the tracks a cue sheet names);
+   *   `options` are pairs of a core option's key and value, set after the
+   *   core has declared its options and before the game loads. A key the
+   *   core never declares is kept and changes nothing.
    *
    *   A game the core reads as a file, and every sibling, is handed to the
    *   module's file system without a copy: the caller must not use those
    *   arrays afterwards. A disc image is hundreds of megabytes, and a second
    *   copy of it is what a page runs out of memory on.
    */
-  static async create(createModule, { game, name, files = {}, siblings = {}, moduleOptions = {} }) {
+  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], moduleOptions = {} }) {
     // A copy: the factory turns the object it is given into the module itself,
     // so two instances made from one options object would be one instance.
     const module = await createModule({ ...moduleOptions })
@@ -40,6 +43,14 @@ export class HostedCore {
     }
     module._rl_set_directories(module.stringToNewUTF8(SYSTEM_DIR), module.stringToNewUTF8(SAVE_DIR))
     if (!module._rl_init()) throw new Error('the core refused to start')
+    for (const [key, value] of options) {
+      const k = module.stringToNewUTF8(key)
+      const v = module.stringToNewUTF8(value)
+      const taken = module._rl_set_option(k, v)
+      module._rl_free(k)
+      module._rl_free(v)
+      if (!taken) throw new Error(`the host has no room left for the option ${key}`)
+    }
 
     // The core says, per kind of file, whether it wants the bytes or the file.
     const path = `${GAME_DIR}/${name}`
