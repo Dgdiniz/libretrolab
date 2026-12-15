@@ -84,6 +84,7 @@ static struct {
    bool presenting;
    uint32_t frame_count;
    int savestate_context;
+   bool fast_savestates;
 
    /* options */
    struct rl_option options[RL_MAX_OPTIONS];
@@ -313,9 +314,10 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          *(unsigned *)data = RL_MAX_PORTS;
          return ANSWERED(command);
 
-      /* Bit 0: the picture is wanted. Bit 1: the sound is wanted. */
+      /* Bit 0: the picture is wanted. Bit 1: the sound is wanted. Bit 2: the
+       * states are short-lived. */
       case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
-         *(int *)data = host.presenting ? 3 : 0;
+         *(int *)data = (host.presenting ? 3 : 0) | (host.fast_savestates ? 4 : 0);
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
          *(bool *)data = false;
@@ -810,6 +812,11 @@ RL_API size_t rl_memory_size(unsigned id)
 RL_API void rl_set_savestate_context(int context)
 {
    host.savestate_context = context;
+}
+
+RL_API void rl_set_fast_savestates(int enabled)
+{
+   host.fast_savestates = enabled != 0;
 }
 
 /* ---- options ------------------------------------------------------------ */

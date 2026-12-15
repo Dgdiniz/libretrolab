@@ -168,6 +168,18 @@ export class HostedCore {
 
   // ---- state and memory --------------------------------------------------
 
+  /**
+   * Tells the core whether the states it is asked for are short-lived (taken
+   * and loaded back within the same run, as rollback does) or kept. A core
+   * may save more in a short-lived state, so that the frames after a load are
+   * exactly the frames that followed the save.
+   */
+  setShortLivedStates(enabled) {
+    this.module._rl_set_fast_savestates(enabled ? 1 : 0)
+    // RETRO_SAVESTATE_CONTEXT_ROLLBACK_NETPLAY is 3; the normal context is 0.
+    this.module._rl_set_savestate_context(enabled ? 3 : 0)
+  }
+
   get stateSize() {
     return this.module._rl_state_size()
   }

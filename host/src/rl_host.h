@@ -137,6 +137,14 @@ size_t rl_memory_size(unsigned id);
  * (enum retro_savestate_context). The default is the normal context. */
 void rl_set_savestate_context(int context);
 
+/* 1 while the states asked for are taken and loaded back within the same
+ * run, as rollback and run-ahead do; 0 (the default) for states that are
+ * kept. Some cores leave out of a kept state what they can rebuild, sound
+ * buffers for instance, and then the frames after a load are not the frames
+ * that followed the save: a core told the states are short-lived saves all
+ * of it. */
+void rl_set_fast_savestates(int enabled);
+
 /* ---- options ----------------------------------------------------------- */
 
 unsigned rl_option_count(void);

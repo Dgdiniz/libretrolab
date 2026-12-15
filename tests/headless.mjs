@@ -47,8 +47,15 @@ function buttonsAt(frame) {
   return order[step % order.length]
 }
 
+const SHORT_LIVED = args.includes('--short-lived-states')
+
 async function boot() {
   const core = await createCore({ printErr: (text) => process.stderr.write(`${text}\n`) })
+  // Rollback takes a state and loads it back within the run; a core is told so.
+  if (SHORT_LIVED) {
+    core._rl_set_fast_savestates(1)
+    core._rl_set_savestate_context(3)
+  }
   core.FS.mkdirTree('/rl/system')
   core.FS.mkdirTree('/rl/save')
   core._rl_set_directories(core.stringToNewUTF8('/rl/system'), core.stringToNewUTF8('/rl/save'))
@@ -214,6 +221,7 @@ const wasmBytes = readFileSync(wasmPath)
 const imports = WebAssembly.Module.imports(new WebAssembly.Module(wasmBytes)).map((i) => `${i.module}.${i.name}`)
 
 const report = {
+  states: SHORT_LIVED ? 'short-lived' : 'kept',
   module: { wasmBytes: wasmBytes.length, jsBytes: readFileSync(modulePath).length, sha256: digest(wasmBytes), imports },
   game: { bytes: game.length, sha256: digest(game) },
   info,
@@ -230,7 +238,7 @@ const report = {
 if (option('json')) writeFileSync(resolve(option('json')), `${JSON.stringify(report, null, 2)}\n`)
 
 const failed = Object.entries(checks).filter(([, ok]) => !ok)
-console.log(`${info.library}  ${info.picture} ${info.pixelFormat}  ${info.fps.toFixed(4)} fps  ${info.sampleRate} Hz  ${info.region}`)
+console.log(`${info.library}  ${info.picture} ${info.pixelFormat}  ${info.fps.toFixed(4)} fps  ${info.sampleRate} Hz  ${info.region}  (states: ${report.states})`)
 console.log(`module: ${(wasmBytes.length / 1024).toFixed(0)} KiB wasm, ${imports.length} imports`)
 console.log(`${FRAMES} frames: ${report.samples} sample frames (expected about ${report.expectedSamples}), ${report.freshPictures} new pictures`)
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`)
