@@ -192,3 +192,18 @@ test('a core offered no clock is refused one', async () => {
   core.runFrame()
   assert.equal(answersOf(core).value(A.nowOk), 0)
 })
+
+test('what a core leaves untouched in a state is zero, whatever the memory held', async () => {
+  const core = await boot()
+  core.runFrame()
+  const clean = core.saveState()
+  // The probe reports 64 bytes more than its machine fills.
+  assert.equal(clean.length, core.stateSize)
+  assert.deepEqual([...clean.subarray(clean.length - 64)], new Array(64).fill(0))
+  // Dirty the memory a state is next written into, and take the state again.
+  const m = core.module
+  const at = m._rl_alloc(core.stateSize)
+  m.HEAPU8.fill(0xaa, at, at + core.stateSize)
+  m._rl_free(at)
+  assert.deepEqual(core.saveState(), clean)
+})

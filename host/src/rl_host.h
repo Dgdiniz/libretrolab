@@ -134,7 +134,10 @@ unsigned rl_region(void);
 /* ---- state and memory -------------------------------------------------- */
 
 size_t rl_state_size(void);
-/* Each returns 1 on success. */
+/* Each returns 1 on success. A core may report more room than a state fills:
+ * rl_state_save clears the buffer first, so the bytes the core leaves
+ * untouched are zero and two machines in the same state give the same
+ * bytes. */
 int rl_state_save(void *buffer, size_t size);
 int rl_state_load(const void *buffer, size_t size);
 /* A summary of the machine's state: FNV-1a, 64 bits, over the bytes the core

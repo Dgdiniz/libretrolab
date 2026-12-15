@@ -912,7 +912,13 @@ RL_API size_t rl_state_size(void)
 
 RL_API int rl_state_save(void *buffer, size_t size)
 {
-   return host.game_loaded && retro_serialize(buffer, size) ? 1 : 0;
+   if (!host.game_loaded || !buffer)
+      return 0;
+   /* Cleared first: a core may report more room than a state fills, and what
+    * it leaves untouched would otherwise be whatever the buffer held before,
+    * so two machines in the same state would give different bytes. */
+   memset(buffer, 0, size);
+   return retro_serialize(buffer, size) ? 1 : 0;
 }
 
 RL_API int rl_state_load(const void *buffer, size_t size)

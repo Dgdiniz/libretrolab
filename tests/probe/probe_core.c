@@ -26,6 +26,7 @@
 #define FRAMES_PER_SECOND 60
 #define SAMPLE_RATE 48000
 #define SAMPLES_PER_FRAME (SAMPLE_RATE / FRAMES_PER_SECOND)
+#define STATE_SLACK 64
 
 enum answer {
    ANSWER_MAGIC = 0,           /* 0x42504c52, "RLPB" in memory */
@@ -286,9 +287,11 @@ static void note_context(void)
    answers.value[ANSWER_CONTEXT] = (uint32_t)context;
 }
 
+/* More room than a state fills, as some cores report: what is past the
+ * machine is left untouched. */
 size_t retro_serialize_size(void)
 {
-   return sizeof(machine);
+   return sizeof(machine) + STATE_SLACK;
 }
 
 bool retro_serialize(void *data, size_t size)
