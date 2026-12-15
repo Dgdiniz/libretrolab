@@ -47,3 +47,8 @@ With the Emscripten tools on the path:
     RL_MODULE=/tmp/probe.mjs RL_GAME=README.md node --test tests/hosted-core.test.mjs
 
 The probe needs no game of anyone's: any file serves as one.
+
+## Licence
+
+MIT (`LICENSE`). `host/include/libretro.h` is the libretro API header, under
+the MIT licence statement it carries at its top.
