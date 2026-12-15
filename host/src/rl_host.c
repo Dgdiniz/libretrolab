@@ -394,6 +394,9 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK:
       case RETRO_ENVIRONMENT_GET_THROTTLE_STATE:
       case RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE:
+      /* A picture area of the frontend's for the core to draw straight into:
+       * it saves a copy a frame. Declined, the core draws into its own. */
+      case RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER:
          return DECLINED(command);
 
       default:
