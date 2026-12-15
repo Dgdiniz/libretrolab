@@ -19,14 +19,23 @@ const AUDIO_QUEUE_SAMPLES = 65536
 export class HostedCore {
   /**
    * @param {(options?: object) => Promise<object>} createModule the module's factory
-   * @param {{ game: Uint8Array, name: string, files?: Record<string, Uint8Array>, moduleOptions?: object }} input
+   * @param {{ game: Uint8Array, name: string, files?: Record<string, Uint8Array>, siblings?: Record<string, Uint8Array>, moduleOptions?: object }} input
    *   `name` is the game's file name (the core reads its extension); `files`
-   *   are placed in the system directory before the core starts (a BIOS).
+   *   are placed in the system directory before the core starts (a BIOS);
+   *   `siblings` are placed beside the game (the tracks a cue sheet names).
+   *
+   *   A game the core reads as a file, and every sibling, is handed to the
+   *   module's file system without a copy: the caller must not use those
+   *   arrays afterwards. A disc image is hundreds of megabytes, and a second
+   *   copy of it is what a page runs out of memory on.
    */
-  static async create(createModule, { game, name, files = {}, moduleOptions = {} }) {
+  static async create(createModule, { game, name, files = {}, siblings = {}, moduleOptions = {} }) {
     const module = await createModule(moduleOptions)
     for (const dir of [SYSTEM_DIR, SAVE_DIR, GAME_DIR]) module.FS.mkdirTree(dir)
     for (const [file, bytes] of Object.entries(files)) module.FS.writeFile(`${SYSTEM_DIR}/${file}`, bytes)
+    for (const [file, bytes] of Object.entries(siblings)) {
+      module.FS.writeFile(`${GAME_DIR}/${file}`, bytes, { canOwn: true })
+    }
     module._rl_set_directories(module.stringToNewUTF8(SYSTEM_DIR), module.stringToNewUTF8(SAVE_DIR))
     if (!module._rl_init()) throw new Error('the core refused to start')
 
@@ -35,7 +44,7 @@ export class HostedCore {
     const pathPointer = module.stringToNewUTF8(path)
     let loaded
     if (module._rl_content_needs_file(pathPointer)) {
-      module.FS.writeFile(path, game)
+      module.FS.writeFile(path, game, { canOwn: true })
       loaded = module._rl_load_game(0, 0, pathPointer)
     } else {
       const data = module._rl_alloc(game.length)

@@ -15,7 +15,10 @@ const modulePath = resolve(process.env.RL_MODULE ?? '')
 const gamePath = resolve(process.env.RL_GAME ?? '')
 const { default: createModule } = await import(pathToFileURL(modulePath).href)
 const game = readFileSync(gamePath)
-const boot = () => HostedCore.create(createModule, { game, name: basename(gamePath) })
+// A copy for each instance: the wrapper hands a game read as a file to the
+// module without copying it, so the bytes belong to that module from then on.
+const boot = (extra = {}) =>
+  HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), ...extra })
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 /** A core state inside the container RetroArch writes around one. */
@@ -108,4 +111,15 @@ test('frames without picture or sound leave the same state', async () => {
   }
   assert.equal(digest(a.saveState()), digest(b.saveState()))
   assert.equal(b.audioAvailable, 0)
+})
+
+test('places system files and the files beside the game where the core looks for them', async () => {
+  const bios = new Uint8Array([1, 2, 3, 4])
+  const track = new Uint8Array([9, 8, 7])
+  const core = await boot({ files: { 'bios.bin': bios }, siblings: { 'track 02.bin': track } })
+  assert.deepEqual([...core.module.FS.readFile('/rl/system/bios.bin')], [1, 2, 3, 4])
+  assert.deepEqual([...core.module.FS.readFile('/rl/game/track 02.bin')], [9, 8, 7])
+  // The game still runs with them there.
+  core.runFrame()
+  assert.equal(core.frameCount, 1)
 })
