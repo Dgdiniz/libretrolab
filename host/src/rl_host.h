@@ -127,6 +127,12 @@ size_t rl_state_size(void);
 /* Each returns 1 on success. */
 int rl_state_save(void *buffer, size_t size);
 int rl_state_load(const void *buffer, size_t size);
+/* A summary of the machine's state: FNV-1a, 64 bits, over the bytes the core
+ * serializes, written as two 32-bit halves, the low one first. Two machines
+ * in the same state give the same summary only if the core's state is
+ * complete and its bytes are stable; the determinism test says whether they
+ * are. Returns 0 when the core cannot serialize. */
+int rl_state_hash(uint32_t *halves);
 
 /* A memory region the core exposes (RETRO_MEMORY_SAVE_RAM and the others).
  * NULL and 0 when the core has none. */

@@ -86,6 +86,10 @@ static struct {
    int savestate_context;
    bool fast_savestates;
 
+   /* where a state is written to be summarised */
+   uint8_t *hash_buffer;
+   size_t hash_capacity;
+
    /* options */
    struct rl_option options[RL_MAX_OPTIONS];
    unsigned option_count;
@@ -800,6 +804,37 @@ RL_API int rl_state_save(void *buffer, size_t size)
 RL_API int rl_state_load(const void *buffer, size_t size)
 {
    return host.game_loaded && retro_unserialize(buffer, size) ? 1 : 0;
+}
+
+RL_API int rl_state_hash(uint32_t *halves)
+{
+   /* FNV-1a, 64 bits, over the state as the core serializes it. The buffer is
+    * cleared first: a core may report more room than a state fills, and what
+    * it leaves untouched must not reach the summary. */
+   uint64_t hash = 0xcbf29ce484222325ull;
+   size_t size = host.game_loaded ? retro_serialize_size() : 0;
+   size_t i;
+   if (!size || !halves)
+      return 0;
+   if (size > host.hash_capacity)
+   {
+      free(host.hash_buffer);
+      host.hash_buffer   = (uint8_t *)malloc(size);
+      host.hash_capacity = host.hash_buffer ? size : 0;
+   }
+   if (!host.hash_buffer)
+      return 0;
+   memset(host.hash_buffer, 0, size);
+   if (!retro_serialize(host.hash_buffer, size))
+      return 0;
+   for (i = 0; i < size; i++)
+   {
+      hash ^= host.hash_buffer[i];
+      hash *= 0x100000001b3ull;
+   }
+   halves[0] = (uint32_t)hash;
+   halves[1] = (uint32_t)(hash >> 32);
+   return 1;
 }
 
 RL_API void *rl_memory_data(unsigned id)

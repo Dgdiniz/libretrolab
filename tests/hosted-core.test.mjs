@@ -123,3 +123,27 @@ test('places system files and the files beside the game where the core looks for
   core.runFrame()
   assert.equal(core.frameCount, 1)
 })
+
+test('summarises the state inside the module, the same for the same state', async () => {
+  const one = await boot()
+  const two = await boot()
+  for (let frame = 0; frame < 120; frame++) {
+    one.setInput(0, frame % 40 < 20 ? 1 << 4 : 0)
+    two.setInput(0, frame % 40 < 20 ? 1 << 4 : 0)
+    one.runFrame()
+    two.runFrame()
+  }
+  const summary = one.stateHash()
+  assert.equal(typeof summary, 'bigint')
+  assert.equal(summary, two.stateHash())
+  // The summary is FNV-1a over the very bytes a save gives.
+  let expected = 0xcbf29ce484222325n
+  for (const byte of one.saveState()) expected = ((expected ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn
+  assert.equal(summary, expected)
+  // A different machine gives another.
+  two.setInput(0, 1 << 5)
+  two.runFrame()
+  one.setInput(0, 0)
+  one.runFrame()
+  assert.notEqual(one.stateHash(), two.stateHash())
+})

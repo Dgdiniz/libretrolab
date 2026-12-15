@@ -216,6 +216,19 @@ export class HostedCore {
     return !!ok
   }
 
+  /**
+   * A summary of the machine's state, computed inside the module: 64 bits,
+   * as a BigInt. Two instances in the same state give the same summary when
+   * the core's state is complete and its bytes are stable.
+   */
+  stateHash() {
+    const m = this.module
+    if (!this.hashAt) this.hashAt = m._rl_alloc(8)
+    if (!m._rl_state_hash(this.hashAt)) throw new Error('the core could not summarise its state')
+    const view = new DataView(m.HEAPU8.buffer, this.hashAt, 8)
+    return (BigInt(view.getUint32(4, true)) << 32n) | BigInt(view.getUint32(0, true))
+  }
+
   /** A memory region the core exposes (0 is the save RAM), or null. */
   memory(id) {
     const m = this.module
