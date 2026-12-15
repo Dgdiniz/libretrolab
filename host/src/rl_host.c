@@ -447,6 +447,12 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_GET_LANGUAGE:
       case RETRO_ENVIRONMENT_GET_VFS_INTERFACE:
       case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE:
+      /* A camera, a sensor (tilt, light), a microphone, a place on the map:
+       * cartridges that had them ask; the game runs without. */
+      case RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE:
+      case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE:
+      case RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE:
+      case RETRO_ENVIRONMENT_GET_LOCATION_INTERFACE:
       case RETRO_ENVIRONMENT_GET_LED_INTERFACE:
       case RETRO_ENVIRONMENT_GET_PERF_INTERFACE:
       case RETRO_ENVIRONMENT_GET_USERNAME:

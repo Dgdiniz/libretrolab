@@ -54,17 +54,34 @@ test('reports what the core says about itself', async () => {
 
 test('a frame brings a picture and its samples', async () => {
   const core = await boot()
-  for (let i = 0; i < 30; i++) core.runFrame()
+  // A core may change its sample rate as the game runs (mGBA does when the
+  // game sets its sound resolution): each frame is expected to bring what
+  // the rate it began with gives, and the frame of a change may bring
+  // anything between the two. A frame may also be longer than the frame
+  // rate says (a Game Boy with its screen off), so the count is held to
+  // two parts in a hundred.
+  let expected = 0
+  let slack = 8
+  let got = 0
+  for (let i = 0; i < 30; i++) {
+    const rate = core.info.sampleRate
+    core.runFrame()
+    expected += (2 * rate) / core.info.fps
+    if (core.info.sampleRate !== rate) slack += Math.ceil((2 * Math.max(rate, core.info.sampleRate)) / core.info.fps)
+    // The last frames stay in the queue for the checks below.
+    if (i < 27) got += core.takeAudio(1 << 20).length
+  }
   const picture = core.picture
   assert.ok(picture.width > 0 && picture.height > 0)
   assert.equal(core.pictureBytes().length, picture.width * picture.height * 4)
-  const expected = Math.round((30 * core.info.sampleRate) / core.info.fps) * 2
-  assert.ok(Math.abs(core.audioAvailable - expected) <= 8, `${core.audioAvailable} samples, expected about ${expected}`)
+  got += core.audioAvailable
+  assert.ok(Math.abs(got - Math.round(expected)) <= slack + expected / 50, `${got} samples, expected about ${Math.round(expected)}`)
   const before = core.audioAvailable
-  const taken = core.takeAudio(1000)
-  assert.equal(taken.length, 1000)
+  const take = Math.min(1000, before - (before % 2))
+  const taken = core.takeAudio(take)
+  assert.equal(taken.length, take)
   assert.ok(taken.every((s) => s >= -1 && s <= 1))
-  assert.equal(core.audioAvailable, before - 1000)
+  assert.equal(core.audioAvailable, before - take)
 })
 
 test('the sound queue drops the oldest samples when nobody takes them', async () => {

@@ -124,11 +124,15 @@ function loadState(core, bytes) {
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
+/** The sample rates the core reported, in the order it first reported each. */
+const ratesSeen = []
+
 /** Runs frames [from, to) and returns what came out of them. */
 function run(core, from, to, { headless = false } = {}) {
   const picture = createHash('sha256')
   const sound = createHash('sha256')
   let samples = 0
+  let expected = 0
   let fresh = 0
   for (let frame = from; frame < to; frame++) {
     core._rl_set_input(0, buttonsAt(frame))
@@ -136,13 +140,18 @@ function run(core, from, to, { headless = false } = {}) {
       core._rl_run_frame_headless()
       continue
     }
+    // A core may change its sample rate as the game runs: a frame is
+    // expected to bring what the rate it began with gives.
+    const rate = core._rl_sample_rate()
+    if (!ratesSeen.includes(rate)) ratesSeen.push(rate)
+    expected += rate / core._rl_fps()
     core._rl_run_frame()
     picture.update(frameBytes(core))
     sound.update(audioBytes(core))
     samples += core._rl_audio_frames()
     fresh += core._rl_video_fresh()
   }
-  return { picture: picture.digest('hex'), sound: sound.digest('hex'), samples, fresh }
+  return { picture: picture.digest('hex'), sound: sound.digest('hex'), samples, expected, fresh }
 }
 
 function timed(fn, repeat = 1) {
@@ -243,7 +252,8 @@ const report = {
   info,
   frames: FRAMES,
   samples: firstHalf.samples + secondHalf.samples,
-  expectedSamples: Math.round((FRAMES * info.sampleRate) / info.fps),
+  expectedSamples: Math.round(firstHalf.expected + secondHalf.expected),
+  sampleRates: [...ratesSeen],
   freshPictures: firstHalf.fresh + secondHalf.fresh,
   digests: { picture: [firstHalf.picture, secondHalf.picture], sound: [firstHalf.sound, secondHalf.sound], stateAtEnd: digest(stateAtEnd) },
   checks,
@@ -254,7 +264,7 @@ const report = {
 if (option('json')) writeFileSync(resolve(option('json')), `${JSON.stringify(report, null, 2)}\n`)
 
 const failed = Object.entries(checks).filter(([, ok]) => !ok)
-console.log(`${info.library}  ${info.picture} ${info.pixelFormat}  ${info.fps.toFixed(4)} fps  ${info.sampleRate} Hz  ${info.region}  (states: ${report.states})`)
+console.log(`${info.library}  ${info.picture} ${info.pixelFormat}  ${info.fps.toFixed(4)} fps  ${report.sampleRates.join(' Hz, then ')} Hz  ${info.region}  (states: ${report.states})`)
 console.log(`module: ${(wasmBytes.length / 1024).toFixed(0)} KiB wasm, ${imports.length} imports`)
 console.log(`${FRAMES} frames: ${report.samples} sample frames (expected about ${report.expectedSamples}), ${report.freshPictures} new pictures`)
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`)
