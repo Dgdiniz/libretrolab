@@ -29,9 +29,16 @@
 //
 // Every instance of a match starts from the state the first one had before
 // its first frame, as the two sides of a netplay session start from one
-// state sent across. The test says, apart, whether an instance started later
-// begins in that state by itself: a core that reads the computer's clock when
-// it starts does not.
+// state sent across, and every instance is given the same calendar clock,
+// held, as a session gives its two sides. The test says, apart:
+//
+//   - whether an instance started later begins in that state by itself, given
+//     the session's clock and offered no clock at all: a core that reads the
+//     computer's clock when it starts does not;
+//   - whether the instance that gave its starting state and the one that
+//     loaded it stay the same machine: a core may drop on a load something it
+//     holds right after it starts, and then the side that sends a state has
+//     to load it too.
 //
 // SPDX-License-Identifier: MIT
 import { createHash } from 'node:crypto'
@@ -99,12 +106,20 @@ function inputsOf(next, frames) {
   return out
 }
 
-async function bootAlone() {
+/**
+ * The calendar clock every instance is given: one start time, held, as the
+ * two sides of a session are given. A core that emulates a clock and takes it
+ * from the frontend then starts the same on both sides.
+ */
+const SESSION_CLOCK = { startMs: Date.UTC(2026, 0, 1, 12, 0, 0), utcOffsetSeconds: 0, held: true }
+
+async function bootAlone(clock = SESSION_CLOCK) {
   const core = await HostedCore.create(createModule, {
     game: new Uint8Array(game),
     name: basename(gamePath),
     files: systemFiles,
     options: coreOptions,
+    clock,
     moduleOptions: { print: () => {}, printErr: () => {} },
   })
   // Rollback takes a state and loads it back within the run; a core is told so.
@@ -356,16 +371,43 @@ console.log(
 )
 const reset = await factoryReset()
 
-// An instance started now, some seconds after the first: the same start by itself?
+// An instance started now, some seconds after the first: the same start by
+// itself? Asked twice: given the session's clock, and offered no clock at all.
 while (Date.now() - startedAt < 2100) await new Promise((done) => setTimeout(done, 100))
 const late = await bootAlone()
 const startsAlike = digest(late.saveState()) === digest(start)
-console.log(`start: an instance started later ${startsAlike ? 'begins in the same state by itself' : 'does NOT begin in the same state by itself: a session has to send one side\'s state to the other'}`)
+const firstUnclocked = await bootAlone(false)
+const firstUnclockedState = digest(firstUnclocked.saveState())
+await new Promise((done) => setTimeout(done, 2100))
+const lateUnclocked = await bootAlone(false)
+const startsAlikeUnclocked = digest(lateUnclocked.saveState()) === firstUnclockedState
+console.log(
+  `start: given the session's clock, an instance started later ${startsAlike ? 'begins in the same state' : 'does NOT begin in the same state: a session has to send one side\'s state to the other'}; `
+  + `offered no clock, it ${startsAlikeUnclocked ? 'begins in the same state too' : 'does NOT'}`,
+)
+
+// The instance that gives its starting state and the one that loads it: the
+// same machine from then on? A core may drop, on a load, something it holds
+// right after it starts; the side that sends a state then has to load it too.
+const giver = await bootAlone()
+const taker = await bootAlone()
+taker.loadState(giver.saveState())
+const quiet = new Uint16Array(1)
+let giverStaysAlike = true
+for (let frame = 0; frame < 120 && giverStaysAlike; frame++) {
+  for (const core of [giver, taker]) {
+    core.setInput(0, quiet[0])
+    core.setInput(1, quiet[0])
+    core.runFrameHeadless()
+  }
+  giverStaysAlike = digest(giver.saveState()) === digest(taker.saveState())
+}
+console.log(`starting state: the instance that gave it and the one that loaded it ${giverStaysAlike ? 'stay the same machine' : 'do NOT stay the same machine: the side that sends a state has to load it too'}`)
 const says = (value) => (value === null ? 'the core refused the game' : value ? 'the same machine as a fresh instance' : 'NOT the machine a fresh instance has')
 console.log(`reset: the core's reset gives ${says(reset.reset)}; the game taken out and put back gives ${says(reset.gameReloaded)}`)
 
 const jsonPath = option('json', null)
 if (jsonPath) {
-  writeFileSync(resolve(jsonPath), `${JSON.stringify({ info, frames: FRAMES, maxLag: MAX_LAG, checkpoint: CHECKPOINT, window: WINDOW, latePort: LATE_PORT, shortLived: SHORT_LIVED, matches, costs: measured, reset, startsAlike }, null, 2)}\n`)
+  writeFileSync(resolve(jsonPath), `${JSON.stringify({ info, frames: FRAMES, maxLag: MAX_LAG, checkpoint: CHECKPOINT, window: WINDOW, latePort: LATE_PORT, shortLived: SHORT_LIVED, matches, costs: measured, reset, startsAlike, startsAlikeUnclocked, giverStaysAlike }, null, 2)}\n`)
 }
 process.exit(failed ? 1 : 0)

@@ -1,0 +1,329 @@
+/*
+ * A libretro core with no console in it, for testing a frontend.
+ *
+ * It asks its frontend what a real core asks (whether the picture and the
+ * sound are wanted, what becomes of the frame, what kind of state is being
+ * taken, what time it is) and keeps the answers where a test reads them: the
+ * block retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM) returns, a row of
+ * little-endian 32-bit values in the order of enum answer below, followed by
+ * the 64 bytes of the time zone's name.
+ *
+ * Its machine is a frame counter, a shift register the buttons of two ports
+ * move, and a clock that starts at the time the frontend gives and advances
+ * by emulated time. The picture and the samples are functions of the
+ * machine, so two instances in the same state show and play the same.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "libretro.h"
+
+#define WIDTH 64
+#define HEIGHT 48
+#define FRAMES_PER_SECOND 60
+#define SAMPLE_RATE 48000
+#define SAMPLES_PER_FRAME (SAMPLE_RATE / FRAMES_PER_SECOND)
+
+enum answer {
+   ANSWER_MAGIC = 0,           /* 0x42504c52, "RLPB" in memory */
+   ANSWER_AV_KNOWN,            /* the frontend answered GET_AUDIO_VIDEO_ENABLE */
+   ANSWER_AV,                  /* its answer, for the last frame */
+   ANSWER_PHASE_KNOWN,         /* the frontend answered GET_EXECUTION_PHASE */
+   ANSWER_PHASE,               /* its answer, for the last frame */
+   ANSWER_CONTEXT_KNOWN,       /* the frontend answered GET_SAVESTATE_CONTEXT */
+   ANSWER_CONTEXT,             /* its answer, at the last state taken or loaded */
+   ANSWER_CLOCK_OFFERED,       /* the frontend offered a calendar clock */
+   ANSWER_START_OK,
+   ANSWER_START_SEC_LOW,
+   ANSWER_START_SEC_HIGH,
+   ANSWER_START_NSEC,
+   ANSWER_START_UTC_OFFSET,
+   ANSWER_NOW_OK,              /* the current time was given, at the last frame */
+   ANSWER_NOW_SEC_LOW,
+   ANSWER_NOW_SEC_HIGH,
+   ANSWER_ZONE_OK,
+   ANSWER_ZONE_STANDARD_OFFSET,
+   ANSWER_LIFETIME_ACCEPTED,   /* the frontend took the managed-state callbacks */
+   ANSWER_PICTURES,            /* pictures handed to the frontend */
+   ANSWER_SAMPLE_BATCHES,      /* batches of samples handed to the frontend */
+   ANSWER_BITMASKS,            /* the frontend gives the buttons as one mask */
+   ANSWER_COUNT
+};
+
+static struct {
+   uint32_t value[ANSWER_COUNT];
+   char zone_name[64];
+} answers;
+
+/* Everything that decides what the next frame is. */
+static struct {
+   uint32_t frame;
+   uint32_t shift;
+   uint32_t clock_low;   /* seconds, local time */
+   uint32_t clock_high;
+   uint32_t clock_frames; /* frames since the clock last gained a second */
+} machine;
+
+static retro_environment_t environment;
+static retro_video_refresh_t video;
+static retro_audio_sample_batch_t audio_batch;
+static retro_input_poll_t input_poll;
+static retro_input_state_t input_state;
+
+static struct retro_calendar_time_interface calendar;
+static uint32_t picture[WIDTH * HEIGHT];
+static int16_t samples[SAMPLES_PER_FRAME * 2];
+static uint32_t seed;
+
+static void on_release(const void *data, size_t size)
+{
+   (void)data;
+   (void)size;
+}
+
+static void start_machine(void)
+{
+   machine.frame = 0;
+   machine.shift = seed ? seed : 0x2545f491u;
+   machine.clock_frames = 0;
+}
+
+void retro_set_environment(retro_environment_t callback)
+{
+   environment = callback;
+}
+
+void retro_set_video_refresh(retro_video_refresh_t callback) { video = callback; }
+void retro_set_audio_sample(retro_audio_sample_t callback) { (void)callback; }
+void retro_set_audio_sample_batch(retro_audio_sample_batch_t callback) { audio_batch = callback; }
+void retro_set_input_poll(retro_input_poll_t callback) { input_poll = callback; }
+void retro_set_input_state(retro_input_state_t callback) { input_state = callback; }
+
+void retro_init(void)
+{
+   struct retro_savestate_lifetime lifetime;
+   memset(&answers, 0, sizeof(answers));
+   answers.value[ANSWER_MAGIC] = 0x42504c52u;
+   lifetime.version = RETRO_SAVESTATE_LIFETIME_VERSION;
+   lifetime.release = on_release;
+   answers.value[ANSWER_LIFETIME_ACCEPTED] =
+      environment(RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME, &lifetime) ? 1 : 0;
+}
+
+void retro_deinit(void) {}
+
+unsigned retro_api_version(void)
+{
+   return RETRO_API_VERSION;
+}
+
+void retro_get_system_info(struct retro_system_info *info)
+{
+   memset(info, 0, sizeof(*info));
+   info->library_name = "rl-probe";
+   info->library_version = "1";
+   info->valid_extensions = "probe";
+   info->need_fullpath = false;
+   info->block_extract = false;
+}
+
+void retro_get_system_av_info(struct retro_system_av_info *info)
+{
+   memset(info, 0, sizeof(*info));
+   info->geometry.base_width = WIDTH;
+   info->geometry.base_height = HEIGHT;
+   info->geometry.max_width = WIDTH;
+   info->geometry.max_height = HEIGHT;
+   info->geometry.aspect_ratio = (float)WIDTH / (float)HEIGHT;
+   info->timing.fps = FRAMES_PER_SECOND;
+   info->timing.sample_rate = SAMPLE_RATE;
+}
+
+void retro_set_controller_port_device(unsigned port, unsigned device)
+{
+   (void)port;
+   (void)device;
+}
+
+void retro_reset(void)
+{
+   /* The clock keeps running across a reset, as one with a battery does. */
+   start_machine();
+}
+
+bool retro_load_game(const struct retro_game_info *game)
+{
+   enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
+   struct retro_calendar_time start;
+   struct retro_calendar_zone zone;
+   int64_t local = 0;
+
+   if (!environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format))
+      return false;
+   answers.value[ANSWER_BITMASKS] = environment(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL) ? 1 : 0;
+
+   /* The first bytes of the game seed the machine, so two games differ. */
+   seed = 0;
+   if (game && game->data && game->size >= 4)
+      memcpy(&seed, game->data, 4);
+
+   memset(&calendar, 0, sizeof(calendar));
+   calendar.interface_version = RETRO_CALENDAR_TIME_INTERFACE_VERSION;
+   if (environment(RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE, &calendar) &&
+       calendar.interface_version >= 1 && calendar.get_start_time) {
+      answers.value[ANSWER_CLOCK_OFFERED] = 1;
+      if (calendar.get_start_time(&start)) {
+         answers.value[ANSWER_START_OK] = 1;
+         answers.value[ANSWER_START_SEC_LOW] = (uint32_t)((uint64_t)start.sec & 0xffffffffu);
+         answers.value[ANSWER_START_SEC_HIGH] = (uint32_t)((uint64_t)start.sec >> 32);
+         answers.value[ANSWER_START_NSEC] = (uint32_t)start.nsec;
+         answers.value[ANSWER_START_UTC_OFFSET] = (uint32_t)start.utc_offset;
+         local = start.sec + start.utc_offset;
+      }
+      if (calendar.get_zone && calendar.get_zone(&zone)) {
+         answers.value[ANSWER_ZONE_OK] = 1;
+         answers.value[ANSWER_ZONE_STANDARD_OFFSET] = (uint32_t)zone.standard_offset;
+         memcpy(answers.zone_name, zone.name, sizeof(answers.zone_name));
+      }
+   } else {
+      memset(&calendar, 0, sizeof(calendar));
+   }
+
+   machine.clock_low = (uint32_t)((uint64_t)local & 0xffffffffu);
+   machine.clock_high = (uint32_t)((uint64_t)local >> 32);
+   start_machine();
+   return true;
+}
+
+bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t count)
+{
+   (void)type;
+   (void)info;
+   (void)count;
+   return false;
+}
+
+void retro_unload_game(void) {}
+
+unsigned retro_get_region(void)
+{
+   return RETRO_REGION_NTSC;
+}
+
+static uint32_t buttons_of(unsigned port)
+{
+   uint32_t held = 0;
+   unsigned id;
+   if (answers.value[ANSWER_BITMASKS])
+      return (uint32_t)(uint16_t)input_state(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+   for (id = 0; id < 16; id++)
+      if (input_state(port, RETRO_DEVICE_JOYPAD, 0, id))
+         held |= 1u << id;
+   return held;
+}
+
+void retro_run(void)
+{
+   int av = 3;
+   enum retro_execution_phase phase = RETRO_EXECUTION_PHASE_RETAINED;
+   struct retro_calendar_time now;
+   uint32_t held;
+   unsigned i;
+
+   answers.value[ANSWER_AV_KNOWN] = environment(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av) ? 1 : 0;
+   if (!answers.value[ANSWER_AV_KNOWN])
+      av = 3;
+   answers.value[ANSWER_AV] = (uint32_t)av;
+   answers.value[ANSWER_PHASE_KNOWN] = environment(RETRO_ENVIRONMENT_GET_EXECUTION_PHASE, &phase) ? 1 : 0;
+   answers.value[ANSWER_PHASE] = (uint32_t)phase;
+   answers.value[ANSWER_NOW_OK] = 0;
+   if (calendar.get_current_time && calendar.get_current_time(&now)) {
+      answers.value[ANSWER_NOW_OK] = 1;
+      answers.value[ANSWER_NOW_SEC_LOW] = (uint32_t)((uint64_t)now.sec & 0xffffffffu);
+      answers.value[ANSWER_NOW_SEC_HIGH] = (uint32_t)((uint64_t)now.sec >> 32);
+   }
+
+   input_poll();
+   held = buttons_of(0) | (buttons_of(1) << 16);
+
+   /* The machine. */
+   machine.frame++;
+   machine.shift ^= held;
+   machine.shift ^= machine.shift << 13;
+   machine.shift ^= machine.shift >> 17;
+   machine.shift ^= machine.shift << 5;
+   if (++machine.clock_frames == FRAMES_PER_SECOND) {
+      machine.clock_frames = 0;
+      if (++machine.clock_low == 0)
+         machine.clock_high++;
+   }
+
+   if (av & 1) {
+      for (i = 0; i < WIDTH * HEIGHT; i++)
+         picture[i] = (machine.shift + i * 2654435761u + machine.clock_low) & 0x00ffffffu;
+      video(picture, WIDTH, HEIGHT, WIDTH * sizeof(uint32_t));
+      answers.value[ANSWER_PICTURES]++;
+   }
+   if (av & 2) {
+      int16_t level = (int16_t)((machine.shift & 0x3fff) - 0x2000);
+      for (i = 0; i < SAMPLES_PER_FRAME; i++) {
+         int16_t sample = (i / 24) & 1 ? level : (int16_t)-level;
+         samples[i * 2] = sample;
+         samples[i * 2 + 1] = sample;
+      }
+      audio_batch(samples, SAMPLES_PER_FRAME);
+      answers.value[ANSWER_SAMPLE_BATCHES]++;
+   }
+}
+
+static void note_context(void)
+{
+   int context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+   answers.value[ANSWER_CONTEXT_KNOWN] = environment(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context) ? 1 : 0;
+   answers.value[ANSWER_CONTEXT] = (uint32_t)context;
+}
+
+size_t retro_serialize_size(void)
+{
+   return sizeof(machine);
+}
+
+bool retro_serialize(void *data, size_t size)
+{
+   if (size < sizeof(machine))
+      return false;
+   note_context();
+   memcpy(data, &machine, sizeof(machine));
+   return true;
+}
+
+bool retro_unserialize(const void *data, size_t size)
+{
+   if (size < sizeof(machine))
+      return false;
+   note_context();
+   memcpy(&machine, data, sizeof(machine));
+   return true;
+}
+
+void retro_cheat_reset(void) {}
+
+void retro_cheat_set(unsigned index, bool enabled, const char *code)
+{
+   (void)index;
+   (void)enabled;
+   (void)code;
+}
+
+void *retro_get_memory_data(unsigned id)
+{
+   return id == RETRO_MEMORY_SYSTEM_RAM ? &answers : NULL;
+}
+
+size_t retro_get_memory_size(unsigned id)
+{
+   return id == RETRO_MEMORY_SYSTEM_RAM ? sizeof(answers) : 0;
+}

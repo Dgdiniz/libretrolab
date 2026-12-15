@@ -16,6 +16,33 @@ const GAME_DIR = '/rl/game'
 /** Samples the sound queue holds before it drops the oldest: about 0.7 s at 48 kHz. */
 const AUDIO_QUEUE_SAMPLES = 65536
 
+/** What becomes of the machine a frame leaves (enum retro_execution_phase). */
+const PHASES = { retained: 0, replay: 1, speculative: 2 }
+
+/**
+ * The calendar clock of this computer, as a core that emulates a clock is
+ * given it: the time now, the local offset from UTC, and the zone.
+ */
+export function clockOfThisComputer(now = new Date()) {
+  const year = now.getFullYear()
+  // Standard time is the offset a zone keeps when no daylight saving is in
+  // effect: the smaller of the year's two offsets east of UTC.
+  const january = -new Date(year, 0, 1).getTimezoneOffset() * 60
+  const july = -new Date(year, 6, 1).getTimezoneOffset() * 60
+  let name = ''
+  try {
+    name = new Intl.DateTimeFormat().resolvedOptions().timeZone ?? ''
+  } catch {
+    name = ''
+  }
+  return {
+    startMs: now.getTime(),
+    utcOffsetSeconds: -now.getTimezoneOffset() * 60,
+    held: false,
+    zone: { standardOffsetSeconds: Math.min(january, july), name },
+  }
+}
+
 export class HostedCore {
   /**
    * @param {(options?: object) => Promise<object>} createModule the module's factory
@@ -27,12 +54,21 @@ export class HostedCore {
    *   core has declared its options and before the game loads. A key the
    *   core never declares is kept and changes nothing.
    *
+   *   `clock` is the calendar clock a core that emulates one starts from:
+   *   `{ startMs, utcOffsetSeconds, held, zone: { standardOffsetSeconds, name } }`.
+   *   Left out, it is this computer's clock at this moment, running. Two
+   *   instances given the same `startMs` start with the same clock, and
+   *   `held: true` keeps the core from reading the time again, which is what
+   *   the two sides of a netplay session and an input replay need. `false`
+   *   offers the core no clock: it then does what it did before frontends
+   *   offered one.
+   *
    *   A game the core reads as a file, and every sibling, is handed to the
    *   module's file system without a copy: the caller must not use those
    *   arrays afterwards. A disc image is hundreds of megabytes, and a second
    *   copy of it is what a page runs out of memory on.
    */
-  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], moduleOptions = {} }) {
+  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, moduleOptions = {} }) {
     // A copy: the factory turns the object it is given into the module itself,
     // so two instances made from one options object would be one instance.
     const module = await createModule({ ...moduleOptions })
@@ -42,6 +78,19 @@ export class HostedCore {
       module.FS.writeFile(`${GAME_DIR}/${file}`, bytes, { canOwn: true })
     }
     module._rl_set_directories(module.stringToNewUTF8(SYSTEM_DIR), module.stringToNewUTF8(SAVE_DIR))
+    if (clock !== false) {
+      const own = clockOfThisComputer()
+      const startMs = clock?.startMs ?? own.startMs
+      const seconds = Math.floor(startMs / 1000)
+      module._rl_set_start_time(seconds, Math.round((startMs - seconds * 1000) * 1e6), clock?.utcOffsetSeconds ?? own.utcOffsetSeconds)
+      module._rl_set_clock_held(clock?.held ? 1 : 0)
+      const zone = clock?.zone ?? (clock?.utcOffsetSeconds === undefined ? own.zone : null)
+      if (zone) {
+        const zoneName = module.stringToNewUTF8(zone.name ?? '')
+        module._rl_set_time_zone(zone.standardOffsetSeconds, zoneName)
+        module._rl_free(zoneName)
+      }
+    }
     if (!module._rl_init()) throw new Error('the core refused to start')
     for (const [key, value] of options) {
       const k = module.stringToNewUTF8(key)
@@ -121,9 +170,27 @@ export class HostedCore {
     if (frames > 0) this.#queueSamples(m._rl_audio_data(), frames * 2)
   }
 
-  /** Runs one frame whose picture and sound nobody will look at. */
+  /**
+   * Runs again a frame that ran before, with corrected input: no picture, no
+   * sound, and the core is told it is a replay. It is what rollback does.
+   */
   runFrameHeadless() {
     this.module._rl_run_frame_headless()
+  }
+
+  /**
+   * Runs one frame saying both things apart: whether its picture and sound
+   * are wanted, and what becomes of the machine it leaves: 'retained' (run
+   * for the first time and kept), 'replay' (run again with corrected input)
+   * or 'speculative' (thrown away, as run-ahead does).
+   */
+  runFrameAs({ present = true, phase = 'retained' } = {}) {
+    const m = this.module
+    if (!(phase in PHASES)) throw new Error(`no such phase: ${phase}`)
+    m._rl_run_frame_as(present ? 1 : 0, PHASES[phase])
+    if (!present) return
+    const frames = m._rl_audio_frames()
+    if (frames > 0) this.#queueSamples(m._rl_audio_data(), frames * 2)
   }
 
   reset() {

@@ -68,6 +68,10 @@ async function boot() {
   core.FS.mkdirTree('/rl/save')
   for (const [name, bytes] of systemFiles) core.FS.writeFile(`/rl/system/${name}`, bytes)
   core._rl_set_directories(core.stringToNewUTF8('/rl/system'), core.stringToNewUTF8('/rl/save'))
+  // One calendar clock for every instance, held: a core that emulates a clock
+  // then starts the same each time, and the instances can be compared.
+  core._rl_set_start_time(Date.UTC(2026, 0, 1, 12, 0, 0) / 1000, 0, 0)
+  core._rl_set_clock_held(1)
   if (!core._rl_init()) throw new Error('rl_init failed')
   for (const [key, value] of coreOptions) {
     if (!core._rl_set_option(core.stringToNewUTF8(key), core.stringToNewUTF8(value))) throw new Error(`option ${key} refused`)

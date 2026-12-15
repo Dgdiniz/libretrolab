@@ -2,6 +2,11 @@
 //
 // usage: RL_MODULE=<module.mjs> RL_GAME=<game file> node --test tests/hosted-core.test.mjs
 //
+// It runs on any core. The probe core (tests/probe) needs no game of anyone's:
+// any file serves. A real core needs a game that reacts to "up" on the first
+// controller within RL_INPUT_FRAMES frames of starting (40 unless set), and,
+// when it needs a BIOS, the files in RL_SYSTEM, separated by commas.
+//
 // SPDX-License-Identifier: MIT
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -15,10 +20,14 @@ const modulePath = resolve(process.env.RL_MODULE ?? '')
 const gamePath = resolve(process.env.RL_GAME ?? '')
 const { default: createModule } = await import(pathToFileURL(modulePath).href)
 const game = readFileSync(gamePath)
+const files = Object.fromEntries(
+  (process.env.RL_SYSTEM ?? '').split(',').filter(Boolean).map((path) => [basename(path), readFileSync(resolve(path))]),
+)
+const INPUT_FRAMES = Number(process.env.RL_INPUT_FRAMES ?? '40')
 // A copy for each instance: the wrapper hands a game read as a file to the
 // module without copying it, so the bytes belong to that module from then on.
 const boot = (extra = {}) =>
-  HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), ...extra })
+  HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), files, ...extra })
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 /** A core state inside the container RetroArch writes around one. */
@@ -69,7 +78,7 @@ test('the buttons change the picture', async () => {
   const a = await boot()
   const b = await boot()
   b.setInput(0, 1 << 4)
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < INPUT_FRAMES; i++) {
     a.runFrame()
     b.runFrame()
   }
@@ -116,7 +125,7 @@ test('frames without picture or sound leave the same state', async () => {
 test('places system files and the files beside the game where the core looks for them', async () => {
   const bios = new Uint8Array([1, 2, 3, 4])
   const track = new Uint8Array([9, 8, 7])
-  const core = await boot({ files: { 'bios.bin': bios }, siblings: { 'track 02.bin': track } })
+  const core = await boot({ files: { ...files, 'bios.bin': bios }, siblings: { 'track 02.bin': track } })
   assert.deepEqual([...core.module.FS.readFile('/rl/system/bios.bin')], [1, 2, 3, 4])
   assert.deepEqual([...core.module.FS.readFile('/rl/game/track 02.bin')], [9, 8, 7])
   // The game still runs with them there.
@@ -150,7 +159,7 @@ test('summarises the state inside the module, the same for the same state', asyn
 
 test('two instances made with the same options object are two machines', async () => {
   const options = { print() {}, printErr() {} }
-  const make = () => HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), moduleOptions: options })
+  const make = () => boot({ moduleOptions: options })
   const one = await make()
   const two = await make()
   assert.notEqual(one.module, two.module)
@@ -160,13 +169,13 @@ test('two instances made with the same options object are two machines', async (
   assert.equal(two.frameCount, 0)
 })
 
-test('options given when an instance is made are the ones the core reads', async () => {
+test('options given when an instance is made are the ones the core reads', async (t) => {
   const plain = await boot()
   // An option with a second value to choose, whatever the core is.
   const choice = plain.options
     .map((o) => ({ ...o, values: (o.spec ?? '').split('; ').slice(1).join('; ').split('|') }))
     .find((o) => o.values.length > 1 && o.values[0] === o.value)
-  assert.ok(choice, 'the core declares no option with a second value')
+  if (!choice) return t.skip('the core declares no option with a second value')
   const other = choice.values[1]
   const set = await boot({ options: [[choice.key, other]] })
   assert.equal(set.options.find((o) => o.key === choice.key).value, other)

@@ -1,0 +1,194 @@
+// What the host tells a core, read back from the probe core: a libretro core
+// with no console in it that keeps the frontend's answers where a test can
+// see them (tests/probe/probe_core.c).
+//
+// usage: tests/probe/build.sh <probe.mjs> && RL_PROBE=<probe.mjs> node --test tests/probe.test.mjs
+//
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { test } from 'node:test'
+import { HostedCore, clockOfThisComputer } from '../host/web/hosted-core.mjs'
+
+const { default: createModule } = await import(pathToFileURL(resolve(process.env.RL_PROBE ?? '')).href)
+
+// The order of enum answer in probe_core.c.
+const A = {
+  magic: 0, avKnown: 1, av: 2, phaseKnown: 3, phase: 4, contextKnown: 5, context: 6,
+  clockOffered: 7, startOk: 8, startSecLow: 9, startSecHigh: 10, startNsec: 11, startUtcOffset: 12,
+  nowOk: 13, nowSecLow: 14, nowSecHigh: 15, zoneOk: 16, zoneStandardOffset: 17,
+  lifetimeAccepted: 18, pictures: 19, sampleBatches: 20, bitmasks: 21, count: 22,
+}
+const SYSTEM_RAM = 2
+const EXPERIMENTAL = 0x10000
+const REQUEST = { phase: 106 | EXPERIMENTAL, lifetime: 105 | EXPERIMENTAL, clock: 107 | EXPERIMENTAL }
+
+const boot = (extra = {}) =>
+  HostedCore.create(createModule, { game: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), name: 'a.probe', ...extra })
+
+/** The probe's answers as numbers, and the zone's name. */
+function answersOf(core) {
+  const bytes = core.memory(SYSTEM_RAM)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const value = (index) => view.getUint32(index * 4, true)
+  const signed = (index) => view.getInt32(index * 4, true)
+  const nameBytes = bytes.subarray(A.count * 4, A.count * 4 + 64)
+  const end = nameBytes.indexOf(0)
+  return {
+    value,
+    signed,
+    seconds: (low, high) => value(high) * 2 ** 32 + value(low),
+    zoneName: new TextDecoder().decode(nameBytes.subarray(0, end < 0 ? 64 : end)),
+  }
+}
+const requestOf = (core, command) => core.requests.find((r) => r.command === command)
+
+test('the probe is the core in the module', async () => {
+  const core = await boot()
+  assert.equal(core.info.library, 'rl-probe')
+  assert.equal(answersOf(core).value(A.magic), 0x42504c52)
+  assert.equal(answersOf(core).value(A.bitmasks), 1)
+})
+
+test('a frame that is shown: picture and sound wanted, and it is the first run of the frame', async () => {
+  const core = await boot()
+  core.runFrame()
+  const a = answersOf(core)
+  assert.equal(a.value(A.avKnown), 1)
+  assert.equal(a.value(A.av) & 3, 3)
+  assert.equal(a.value(A.phaseKnown), 1)
+  assert.equal(a.value(A.phase), 0)
+  assert.equal(a.value(A.pictures), 1)
+  assert.equal(a.value(A.sampleBatches), 1)
+  assert.equal(requestOf(core, REQUEST.phase).result, 'answered')
+})
+
+test('a frame run again: neither picture nor sound, and the core is told it is a replay', async () => {
+  const core = await boot()
+  core.runFrame()
+  core.runFrameHeadless()
+  const a = answersOf(core)
+  assert.equal(a.value(A.av) & 3, 0)
+  assert.equal(a.value(A.phase), 1)
+  // The core handed nothing over for the second frame.
+  assert.equal(a.value(A.pictures), 1)
+  assert.equal(a.value(A.sampleBatches), 1)
+})
+
+test('the phase and the output are said apart', async () => {
+  const core = await boot()
+  core.runFrameAs({ present: false, phase: 'speculative' })
+  assert.equal(answersOf(core).value(A.phase), 2)
+  assert.equal(answersOf(core).value(A.av) & 3, 0)
+  core.runFrameAs({ present: true, phase: 'replay' })
+  assert.equal(answersOf(core).value(A.phase), 1)
+  assert.equal(answersOf(core).value(A.av) & 3, 3)
+  core.runFrameAs({ present: false })
+  assert.equal(answersOf(core).value(A.phase), 0)
+  assert.equal(answersOf(core).value(A.av) & 3, 0)
+  assert.throws(() => core.runFrameAs({ phase: 'later' }), /no such phase/)
+})
+
+test('a frame leaves the same machine whatever is done with its picture and its phase', async () => {
+  const shown = await boot()
+  const again = await boot()
+  const ahead = await boot()
+  for (let frame = 0; frame < 90; frame++) {
+    for (const core of [shown, again, ahead]) core.setInput(0, frame % 7 === 0 ? 1 << 4 : 0)
+    shown.runFrame()
+    again.runFrameHeadless()
+    ahead.runFrameAs({ present: false, phase: 'speculative' })
+  }
+  assert.deepEqual(again.saveState(), shown.saveState())
+  assert.deepEqual(ahead.saveState(), shown.saveState())
+})
+
+test('the core is told when its states are short-lived', async () => {
+  const core = await boot()
+  core.saveState()
+  assert.equal(answersOf(core).value(A.contextKnown), 1)
+  assert.equal(answersOf(core).value(A.context), 0)
+  core.setShortLivedStates(true)
+  core.saveState()
+  assert.equal(answersOf(core).value(A.context), 3)
+  core.runFrame()
+  assert.equal(answersOf(core).value(A.av) & 4, 4)
+})
+
+test('states that stay inside the instance are declined', async () => {
+  const core = await boot()
+  assert.equal(answersOf(core).value(A.lifetimeAccepted), 0)
+  assert.equal(requestOf(core, REQUEST.lifetime).result, 'declined')
+})
+
+test('the clock the core starts from is the one it was given', async () => {
+  const startMs = Date.UTC(1999, 11, 31, 23, 59, 58) + 250
+  const core = await boot({
+    clock: { startMs, utcOffsetSeconds: -3 * 3600, held: true, zone: { standardOffsetSeconds: -3 * 3600, name: 'America/Sao_Paulo' } },
+  })
+  const a = answersOf(core)
+  assert.equal(a.value(A.clockOffered), 1)
+  assert.equal(a.value(A.startOk), 1)
+  assert.equal(a.seconds(A.startSecLow, A.startSecHigh), Math.floor(startMs / 1000))
+  assert.equal(a.value(A.startNsec), 250_000_000)
+  assert.equal(a.signed(A.startUtcOffset), -3 * 3600)
+  assert.equal(a.value(A.zoneOk), 1)
+  assert.equal(a.signed(A.zoneStandardOffset), -3 * 3600)
+  assert.equal(a.zoneName, 'America/Sao_Paulo')
+  assert.equal(requestOf(core, REQUEST.clock).result, 'answered')
+})
+
+test('a clock that is held gives the core no current time, and one that runs does', async () => {
+  const held = await boot({ clock: { startMs: 1_000_000_000_000, utcOffsetSeconds: 0, held: true } })
+  held.runFrame()
+  assert.equal(answersOf(held).value(A.nowOk), 0)
+
+  const running = await boot({ clock: { startMs: 1_000_000_000_000, utcOffsetSeconds: 0 } })
+  running.runFrame()
+  const a = answersOf(running)
+  assert.equal(a.value(A.nowOk), 1)
+  // On the clock it was given, not on this computer's: at the start time or a
+  // little after it.
+  const now = a.seconds(A.nowSecLow, A.nowSecHigh)
+  assert.ok(now >= 1_000_000_000 && now < 1_000_000_000 + 60, `the current time was ${now}`)
+})
+
+test('two instances given the same start time are the same machine, and another time is another machine', async () => {
+  const clock = { startMs: Date.UTC(2026, 0, 2, 3, 4, 5), utcOffsetSeconds: 3600, held: true }
+  const one = await boot({ clock })
+  const two = await boot({ clock })
+  const other = await boot({ clock: { ...clock, startMs: clock.startMs + 5000 } })
+  assert.deepEqual(two.saveState(), one.saveState())
+  assert.notDeepEqual(other.saveState(), one.saveState())
+  for (const core of [one, two]) for (let frame = 0; frame < 130; frame++) core.runFrame()
+  assert.deepEqual(two.saveState(), one.saveState())
+})
+
+test('with no clock asked for, the core starts on this computer\'s, with its zone', async () => {
+  const before = Math.floor(Date.now() / 1000)
+  const core = await boot()
+  const after = Math.floor(Date.now() / 1000)
+  const a = answersOf(core)
+  const start = a.seconds(A.startSecLow, A.startSecHigh)
+  assert.ok(start >= before && start <= after, `the start time was ${start}`)
+  const own = clockOfThisComputer()
+  assert.equal(a.signed(A.startUtcOffset), own.utcOffsetSeconds)
+  assert.equal(a.value(A.zoneOk), 1)
+  assert.equal(a.signed(A.zoneStandardOffset), own.zone.standardOffsetSeconds)
+  assert.equal(a.zoneName, own.zone.name)
+})
+
+test('a start offset given without a zone leaves the zone unknown', async () => {
+  const core = await boot({ clock: { startMs: 86_400_000, utcOffsetSeconds: 7200 } })
+  assert.equal(answersOf(core).value(A.zoneOk), 0)
+})
+
+test('a core offered no clock is refused one', async () => {
+  const core = await boot({ clock: false })
+  const a = answersOf(core)
+  assert.equal(a.value(A.clockOffered), 0)
+  assert.equal(requestOf(core, REQUEST.clock).result, 'declined')
+  core.runFrame()
+  assert.equal(answersOf(core).value(A.nowOk), 0)
+})

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "libretro.h"
 
@@ -82,6 +83,7 @@ static struct {
 
    /* the frame in progress */
    bool presenting;
+   enum retro_execution_phase phase;
    uint32_t frame_count;
    int savestate_context;
    bool fast_savestates;
@@ -98,6 +100,14 @@ static struct {
    /* what the core asked for */
    struct rl_env_entry env[RL_ENV_LOG_CAPACITY];
    unsigned env_count;
+
+   /* the calendar clock */
+   bool clock_set;
+   bool clock_held;
+   struct retro_calendar_time clock_start;
+   struct timespec clock_real_at_start;
+   bool zone_set;
+   struct retro_calendar_zone zone;
 
    char *system_dir;
    char *save_dir;
@@ -268,6 +278,46 @@ static void RETRO_CALLCONV on_log(enum retro_log_level level, const char *format
    va_end(arguments);
 }
 
+/* ---- the calendar clock ------------------------------------------------- */
+
+static bool RETRO_CALLCONV on_calendar_start(struct retro_calendar_time *time)
+{
+   if (!time || !host.clock_set)
+      return false;
+   *time = host.clock_start;
+   return true;
+}
+
+static bool RETRO_CALLCONV on_calendar_now(struct retro_calendar_time *time)
+{
+   struct timespec real;
+   int64_t nanoseconds;
+   if (!time || !host.clock_set || host.clock_held)
+      return false;
+   if (clock_gettime(CLOCK_REALTIME, &real) != 0)
+      return false;
+   nanoseconds = (int64_t)host.clock_start.nsec + (int64_t)(real.tv_nsec - host.clock_real_at_start.tv_nsec);
+   time->sec = host.clock_start.sec + (int64_t)(real.tv_sec - host.clock_real_at_start.tv_sec);
+   if (nanoseconds < 0) {
+      nanoseconds += 1000000000;
+      time->sec--;
+   } else if (nanoseconds >= 1000000000) {
+      nanoseconds -= 1000000000;
+      time->sec++;
+   }
+   time->nsec = (int32_t)nanoseconds;
+   time->utc_offset = host.clock_start.utc_offset;
+   return true;
+}
+
+static bool RETRO_CALLCONV on_calendar_zone(struct retro_calendar_zone *zone)
+{
+   if (!zone || !host.zone_set)
+      return false;
+   *zone = host.zone;
+   return true;
+}
+
 static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
 {
    switch (command) {
@@ -327,8 +377,25 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          *(bool *)data = false;
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT:
-         *(int *)data = host.savestate_context;
+         /* A NULL pointer only asks whether the request is known. */
+         if (data)
+            *(int *)data = host.savestate_context;
          return ANSWERED(command);
+      /* What becomes of the machine this frame leaves. */
+      case RETRO_ENVIRONMENT_GET_EXECUTION_PHASE:
+         if (data)
+            *(enum retro_execution_phase *)data = host.phase;
+         return ANSWERED(command);
+      case RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE: {
+         struct retro_calendar_time_interface *clock = (struct retro_calendar_time_interface *)data;
+         if (!clock || clock->interface_version == 0 || !host.clock_set)
+            return DECLINED(command);
+         clock->interface_version = 1;
+         clock->get_start_time = on_calendar_start;
+         clock->get_current_time = on_calendar_now;
+         clock->get_zone = on_calendar_zone;
+         return ANSWERED(command);
+      }
 
       case RETRO_ENVIRONMENT_SET_GEOMETRY:
          host.av.geometry = *(const struct retro_game_geometry *)data;
@@ -401,6 +468,19 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       /* A picture area of the frontend's for the core to draw straight into:
        * it saves a copy a frame. Declined, the core draws into its own. */
       case RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER:
+      /* States that stay inside the instance and may point at its resources:
+       * the host keeps a state as bytes the embedding program can move. */
+      case RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME:
+      /* A cable between two consoles, sound as float, memory to run generated
+       * code from: none offered yet. */
+      case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:
+      case RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE:
+      case RETRO_ENVIRONMENT_GET_NETPLAY_CLIENT_INDEX:
+      case RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT:
+      case RETRO_ENVIRONMENT_GET_MEMORY_STATUS:
+      case RETRO_ENVIRONMENT_EXEC_MEM_ALLOC:
+      case RETRO_ENVIRONMENT_EXEC_MEM_FREE:
+      case RETRO_ENVIRONMENT_GET_JIT_CAPABLE:
          return DECLINED(command);
 
       default:
@@ -652,12 +732,13 @@ RL_API void rl_free(void *pointer)
 
 /* ---- running ------------------------------------------------------------ */
 
-static void run_one(bool presenting)
+static void run_one(bool presenting, enum retro_execution_phase phase)
 {
    if (!host.game_loaded)
       return;
    memcpy(host.input_latched, host.input_next, sizeof(host.input_latched));
    host.presenting = presenting;
+   host.phase = phase;
    host.audio_frames = 0;
    host.frame_fresh = false;
    retro_run();
@@ -666,12 +747,45 @@ static void run_one(bool presenting)
 
 RL_API void rl_run_frame(void)
 {
-   run_one(true);
+   run_one(true, RETRO_EXECUTION_PHASE_RETAINED);
 }
 
 RL_API void rl_run_frame_headless(void)
 {
-   run_one(false);
+   run_one(false, RETRO_EXECUTION_PHASE_REPLAY);
+}
+
+RL_API void rl_run_frame_as(int present, int phase)
+{
+   if (phase != RETRO_EXECUTION_PHASE_REPLAY && phase != RETRO_EXECUTION_PHASE_SPECULATIVE)
+      phase = RETRO_EXECUTION_PHASE_RETAINED;
+   run_one(present != 0, (enum retro_execution_phase)phase);
+}
+
+/* ---- the calendar clock ------------------------------------------------- */
+
+RL_API void rl_set_start_time(double seconds, int32_t nanoseconds, int32_t utc_offset)
+{
+   host.clock_start.sec = (int64_t)seconds;
+   host.clock_start.nsec = nanoseconds < 0 ? 0 : nanoseconds > 999999999 ? 999999999 : nanoseconds;
+   host.clock_start.utc_offset = utc_offset;
+   if (clock_gettime(CLOCK_REALTIME, &host.clock_real_at_start) != 0)
+      memset(&host.clock_real_at_start, 0, sizeof(host.clock_real_at_start));
+   host.clock_set = true;
+}
+
+RL_API void rl_set_clock_held(int held)
+{
+   host.clock_held = held != 0;
+}
+
+RL_API void rl_set_time_zone(int32_t standard_offset, const char *name)
+{
+   memset(&host.zone, 0, sizeof(host.zone));
+   host.zone.standard_offset = standard_offset;
+   if (name)
+      strncpy(host.zone.name, name, sizeof(host.zone.name) - 1);
+   host.zone_set = true;
 }
 
 RL_API uint32_t rl_frame_count(void)

@@ -72,8 +72,18 @@ void rl_run_frame(void);
 
 /* Runs exactly one frame whose picture and sound nobody will look at: the
  * core is told so and the host converts and queues nothing. The machine ends
- * in the same state as after rl_run_frame. */
+ * in the same state as after rl_run_frame. The core is also told the frame
+ * is one it ran before, run again with corrected input, which is what
+ * rollback does. */
 void rl_run_frame_headless(void);
+
+/* Runs exactly one frame, saying both things apart: `present` is 1 when the
+ * picture and the sound are wanted, and `phase` is what becomes of the
+ * machine the frame leaves (enum retro_execution_phase): 0 a frame run for
+ * the first time and kept, 1 a frame run again with corrected input, 2 a
+ * frame whose result is thrown away. rl_run_frame is (1, 0) and
+ * rl_run_frame_headless is (0, 1). */
+void rl_run_frame_as(int present, int phase);
 
 uint32_t rl_frame_count(void);
 
@@ -150,6 +160,28 @@ void rl_set_savestate_context(int context);
  * that followed the save: a core told the states are short-lived saves all
  * of it. */
 void rl_set_fast_savestates(int enabled);
+
+/* ---- the calendar clock ------------------------------------------------ */
+
+/* The time the game is loaded at, for a core that emulates a clock: seconds
+ * since 1970-01-01 UTC (a double holds whole seconds exactly), nanoseconds
+ * past them, and how many seconds east of UTC the emulated local clock is.
+ * Call before rl_load_game. Two instances given the same start time start
+ * with the same clock. Without this call the core is refused a calendar
+ * clock and does what it did before frontends offered one, which for most
+ * cores is to read the computer's. */
+void rl_set_start_time(double seconds, int32_t nanoseconds, int32_t utc_offset);
+
+/* 1 to hold the clock: the core is refused the current time and advances the
+ * start time by emulated time alone, as a netplay session and an input
+ * replay need. 0 (the default) lets it read the current time, which is the
+ * start time plus the real time gone by since rl_set_start_time. */
+void rl_set_clock_held(int held);
+
+/* The time zone of the clock: seconds east of UTC in standard time, and the
+ * IANA name ("Europe/London"), or NULL or "" when it is not known. Without
+ * this call the core is told the zone is unknown. */
+void rl_set_time_zone(int32_t standard_offset, const char *name);
 
 /* ---- options ----------------------------------------------------------- */
 
