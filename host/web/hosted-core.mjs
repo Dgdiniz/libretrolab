@@ -63,12 +63,18 @@ export class HostedCore {
    *   offers the core no clock: it then does what it did before frontends
    *   offered one.
    *
+   *   `drawFramesRunAgain: true` is for a core in which the picture is part
+   *   of the machine (its renderer sets something the game can read): a
+   *   frame run again is then drawn like any other, and its picture and
+   *   sound are thrown away here. The determinism test says which cores
+   *   need it: states that differ while the pictures agree.
+   *
    *   A game the core reads as a file, and every sibling, is handed to the
    *   module's file system without a copy: the caller must not use those
    *   arrays afterwards. A disc image is hundreds of megabytes, and a second
    *   copy of it is what a page runs out of memory on.
    */
-  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, moduleOptions = {} }) {
+  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, drawFramesRunAgain = false, moduleOptions = {} }) {
     // A copy: the factory turns the object it is given into the module itself,
     // so two instances made from one options object would be one instance.
     const module = await createModule({ ...moduleOptions })
@@ -114,11 +120,12 @@ export class HostedCore {
       loaded = module._rl_load_game(data, game.length, pathPointer)
     }
     if (!loaded) throw new Error(`the core refused the game ${name}`)
-    return new HostedCore(module)
+    return new HostedCore(module, { drawFramesRunAgain })
   }
 
-  constructor(module) {
+  constructor(module, { drawFramesRunAgain = false } = {}) {
     this.module = module
+    this.drawFramesRunAgain = drawFramesRunAgain
     this.queue = new Float32Array(AUDIO_QUEUE_SAMPLES)
     this.queueStart = 0
     this.queueLength = 0
@@ -175,7 +182,9 @@ export class HostedCore {
    * sound, and the core is told it is a replay. It is what rollback does.
    */
   runFrameHeadless() {
-    this.module._rl_run_frame_headless()
+    // Told it is a replay either way; drawn only where the core needs it.
+    if (this.drawFramesRunAgain) this.module._rl_run_frame_as(1, PHASES.replay)
+    else this.module._rl_run_frame_headless()
   }
 
   /**

@@ -207,3 +207,17 @@ test('what a core leaves untouched in a state is zero, whatever the memory held'
   m._rl_free(at)
   assert.deepEqual(core.saveState(), clean)
 })
+
+test('a core that needs its picture gets it on the frames that are run again, and the page gets nothing', async () => {
+  const core = await boot({ drawFramesRunAgain: true })
+  core.runFrame()
+  core.takeAudio(1 << 20)
+  core.runFrameHeadless()
+  const a = answersOf(core)
+  // Drawn, and still told it is a replay.
+  assert.equal(a.value(A.av) & 3, 3)
+  assert.equal(a.value(A.phase), 1)
+  assert.equal(a.value(A.pictures), 2)
+  // Nothing of it reached the sound queue.
+  assert.equal(core.audioAvailable, 0)
+})
