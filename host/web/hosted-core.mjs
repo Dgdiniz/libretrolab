@@ -1,0 +1,271 @@
+// A core linked with rl_host, as one JavaScript object.
+//
+// The module the linker produces exports the rl_* functions; this wraps them
+// so a program deals in bytes, numbers and typed arrays and never in
+// addresses. It runs wherever the module runs: a page, a worker, Node.
+//
+// One HostedCore is one module instance holding one game. A second instance
+// (a determinism check, the other side of a netplay test) is a second module.
+//
+// SPDX-License-Identifier: MIT
+
+const SYSTEM_DIR = '/rl/system'
+const SAVE_DIR = '/rl/save'
+const GAME_DIR = '/rl/game'
+
+/** Samples the sound queue holds before it drops the oldest: about 0.7 s at 48 kHz. */
+const AUDIO_QUEUE_SAMPLES = 65536
+
+export class HostedCore {
+  /**
+   * @param {(options?: object) => Promise<object>} createModule the module's factory
+   * @param {{ game: Uint8Array, name: string, files?: Record<string, Uint8Array>, moduleOptions?: object }} input
+   *   `name` is the game's file name (the core reads its extension); `files`
+   *   are placed in the system directory before the core starts (a BIOS).
+   */
+  static async create(createModule, { game, name, files = {}, moduleOptions = {} }) {
+    const module = await createModule(moduleOptions)
+    for (const dir of [SYSTEM_DIR, SAVE_DIR, GAME_DIR]) module.FS.mkdirTree(dir)
+    for (const [file, bytes] of Object.entries(files)) module.FS.writeFile(`${SYSTEM_DIR}/${file}`, bytes)
+    module._rl_set_directories(module.stringToNewUTF8(SYSTEM_DIR), module.stringToNewUTF8(SAVE_DIR))
+    if (!module._rl_init()) throw new Error('the core refused to start')
+
+    // The core says, per kind of file, whether it wants the bytes or the file.
+    const path = `${GAME_DIR}/${name}`
+    const pathPointer = module.stringToNewUTF8(path)
+    let loaded
+    if (module._rl_content_needs_file(pathPointer)) {
+      module.FS.writeFile(path, game)
+      loaded = module._rl_load_game(0, 0, pathPointer)
+    } else {
+      const data = module._rl_alloc(game.length)
+      module.HEAPU8.set(game, data)
+      loaded = module._rl_load_game(data, game.length, pathPointer)
+    }
+    if (!loaded) throw new Error(`the core refused the game ${name}`)
+    return new HostedCore(module)
+  }
+
+  constructor(module) {
+    this.module = module
+    this.queue = new Float32Array(AUDIO_QUEUE_SAMPLES)
+    this.queueStart = 0
+    this.queueLength = 0
+    this.queueDropped = 0
+  }
+
+  // ---- what the core says about itself and the game ---------------------
+
+  get info() {
+    const m = this.module
+    return {
+      library: m.UTF8ToString(m._rl_library_name()),
+      version: m.UTF8ToString(m._rl_library_version()),
+      extensions: m.UTF8ToString(m._rl_valid_extensions()),
+      fps: m._rl_fps(),
+      sampleRate: m._rl_sample_rate(),
+      baseWidth: m._rl_base_width(),
+      baseHeight: m._rl_base_height(),
+      maxWidth: m._rl_max_width(),
+      maxHeight: m._rl_max_height(),
+      aspectRatio: m._rl_aspect_ratio(),
+      region: m._rl_region() === 0 ? 'NTSC' : 'PAL',
+      pixelFormat: ['0RGB1555', 'XRGB8888', 'RGB565'][m._rl_pixel_format()] ?? 'unknown',
+      hostAbi: m._rl_host_abi(),
+    }
+  }
+
+  get frameCount() {
+    return this.module._rl_frame_count()
+  }
+
+  /** The module's memory: the picture and the samples are read straight from it. */
+  get memoryBuffer() {
+    return this.module.HEAPU8.buffer
+  }
+
+  // ---- running -----------------------------------------------------------
+
+  /** The buttons of one port, one bit per RetroPad button, from the next frame on. */
+  setInput(port, buttons) {
+    this.module._rl_set_input(port, buttons >>> 0)
+  }
+
+  /** Runs one frame and queues its samples. */
+  runFrame() {
+    const m = this.module
+    m._rl_run_frame()
+    const frames = m._rl_audio_frames()
+    if (frames > 0) this.#queueSamples(m._rl_audio_data(), frames * 2)
+  }
+
+  /** Runs one frame whose picture and sound nobody will look at. */
+  runFrameHeadless() {
+    this.module._rl_run_frame_headless()
+  }
+
+  reset() {
+    this.module._rl_reset()
+  }
+
+  // ---- picture -----------------------------------------------------------
+
+  /** Where the last picture is in the module's memory: 8-bit RGBA, no padding. */
+  get picture() {
+    const m = this.module
+    const width = m._rl_video_width()
+    const height = m._rl_video_height()
+    return { pointer: m._rl_video_data(), length: width * height * 4, width, height, fresh: !!m._rl_video_fresh() }
+  }
+
+  /** A view of the last picture, valid until the next frame runs. */
+  pictureBytes() {
+    const { pointer, length } = this.picture
+    return this.module.HEAPU8.subarray(pointer, pointer + length)
+  }
+
+  // ---- sound -------------------------------------------------------------
+
+  /** Stereo-interleaved samples waiting to be taken. */
+  get audioAvailable() {
+    return this.queueLength
+  }
+
+  /** Samples dropped because nobody took them in time. */
+  get audioDropped() {
+    return this.queueDropped
+  }
+
+  /** Takes at most `count` stereo-interleaved samples, as floats, oldest first. */
+  takeAudio(count) {
+    const take = Math.min(count & ~1, this.queueLength)
+    const out = new Float32Array(take)
+    const size = this.queue.length
+    const first = Math.min(take, size - this.queueStart)
+    out.set(this.queue.subarray(this.queueStart, this.queueStart + first))
+    if (take > first) out.set(this.queue.subarray(0, take - first), first)
+    this.queueStart = (this.queueStart + take) % size
+    this.queueLength -= take
+    return out
+  }
+
+  #queueSamples(pointer, count) {
+    const samples = this.module.HEAP16.subarray(pointer >> 1, (pointer >> 1) + count)
+    const size = this.queue.length
+    const overflow = this.queueLength + count - size
+    if (overflow > 0) {
+      this.queueStart = (this.queueStart + overflow) % size
+      this.queueLength -= overflow
+      this.queueDropped += overflow
+    }
+    let at = (this.queueStart + this.queueLength) % size
+    for (let i = 0; i < count; i++) {
+      this.queue[at] = samples[i] / 32768
+      at = at + 1 === size ? 0 : at + 1
+    }
+    this.queueLength += count
+  }
+
+  // ---- state and memory --------------------------------------------------
+
+  get stateSize() {
+    return this.module._rl_state_size()
+  }
+
+  /** The machine's state, as the core serializes it. */
+  saveState() {
+    const m = this.module
+    const size = m._rl_state_size()
+    const at = m._rl_alloc(size)
+    const ok = m._rl_state_save(at, size)
+    const bytes = m.HEAPU8.slice(at, at + size)
+    m._rl_free(at)
+    if (!ok) throw new Error('the core could not save its state')
+    return bytes
+  }
+
+  /** Loads a state. Accepts the bare state and the RetroArch container around one. */
+  loadState(bytes) {
+    const state = unwrapState(bytes)
+    const m = this.module
+    const at = m._rl_alloc(state.length)
+    m.HEAPU8.set(state, at)
+    const ok = m._rl_state_load(at, state.length)
+    m._rl_free(at)
+    return !!ok
+  }
+
+  /** A memory region the core exposes (0 is the save RAM), or null. */
+  memory(id) {
+    const m = this.module
+    const size = m._rl_memory_size(id)
+    const at = m._rl_memory_data(id)
+    return at && size ? m.HEAPU8.subarray(at, at + size) : null
+  }
+
+  // ---- options and requests ----------------------------------------------
+
+  get options() {
+    const m = this.module
+    const list = []
+    for (let i = 0; i < m._rl_option_count(); i++) {
+      list.push({
+        key: m.UTF8ToString(m._rl_option_key(i)),
+        spec: m._rl_option_spec(i) ? m.UTF8ToString(m._rl_option_spec(i)) : null,
+        value: m._rl_option_value(i) ? m.UTF8ToString(m._rl_option_value(i)) : null,
+      })
+    }
+    return list
+  }
+
+  setOption(key, value) {
+    const m = this.module
+    const k = m.stringToNewUTF8(key)
+    const v = m.stringToNewUTF8(value)
+    const ok = m._rl_set_option(k, v)
+    m._rl_free(k)
+    m._rl_free(v)
+    return !!ok
+  }
+
+  /** Every request the core made of the host, with how it was answered. */
+  get requests() {
+    const m = this.module
+    const list = []
+    for (let i = 0; i < m._rl_env_count(); i++) {
+      list.push({
+        command: m._rl_env_command(i),
+        calls: m._rl_env_calls(i),
+        result: { 1: 'answered', 2: 'declined', 3: 'unknown' }[m._rl_env_result(i)],
+      })
+    }
+    return list
+  }
+
+  unload() {
+    this.module._rl_deinit()
+  }
+}
+
+/**
+ * RetroArch wraps a core's state in a container: "RASTATE" and a version
+ * byte, then blocks of a four-letter name and a little-endian size, each
+ * padded to eight bytes. The block named "MEM " is the core's own state.
+ * Bytes that do not start with that header are returned as they are.
+ */
+export function unwrapState(bytes) {
+  const header = 'RASTATE'
+  for (let i = 0; i < header.length; i++) {
+    if (bytes[i] !== header.charCodeAt(i)) return bytes
+  }
+  let at = 8
+  while (at + 8 <= bytes.length) {
+    const name = String.fromCharCode(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3])
+    const size = (bytes[at + 4] | (bytes[at + 5] << 8) | (bytes[at + 6] << 16) | (bytes[at + 7] << 24)) >>> 0
+    at += 8
+    if (name === 'MEM ') return bytes.subarray(at, at + size)
+    if (name === 'END ') break
+    at += (size + 7) & ~7
+  }
+  throw new Error('the state container holds no core state')
+}
