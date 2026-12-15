@@ -2,6 +2,7 @@
 //
 // usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3]
 //          [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states]
+//          [--draw-again]
 //          [--system <file>]... [--option key=value]... [--json <report.json>]
 //
 // --system places a file in the core's system directory (a BIOS the core
@@ -22,6 +23,10 @@
 //
 // The last one is what catches a state that leaves something out: what is not
 // in the state shows up on the screen or in the sound some frames later.
+//
+// --draw-again draws the frames that are run again too (their picture is
+// thrown away): for a core in which skipping the picture changes the machine,
+// which the test shows as states that differ with pictures that agree.
 //
 // --sabotage runs one frame again with a wrong input and leaves it so. The
 // test must then fail: it is how to know that the game reacts to the late
@@ -68,6 +73,14 @@ const WINDOW = Number(option('window', '60'))
 const LATE_PORT = Number(option('late-port', '1'))
 const SHORT_LIVED = !args.includes('--kept-states')
 const SABOTAGE = args.includes('--sabotage')
+// Frames run again are drawn too, and their picture thrown away here: for a
+// core in which skipping the picture changes the machine.
+const DRAW_AGAIN = args.includes('--draw-again')
+const runAgain = (core) => {
+  if (!DRAW_AGAIN) return core.runFrameHeadless()
+  core.runFrameAs({ present: true, phase: 'replay' })
+  core.takeAudio(1 << 20)
+}
 
 const game = readFileSync(gamePath)
 const systemFiles = Object.fromEntries(every('system').map((path) => [basename(path), readFileSync(resolve(path))]))
@@ -158,7 +171,7 @@ function present(core, one, two) {
 
 function resimulate(core, one, two) {
   hold(core, one, two)
-  core.runFrameHeadless()
+  runAgain(core)
 }
 
 async function match(seed) {
