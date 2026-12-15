@@ -30,7 +30,9 @@ export class HostedCore {
    *   copy of it is what a page runs out of memory on.
    */
   static async create(createModule, { game, name, files = {}, siblings = {}, moduleOptions = {} }) {
-    const module = await createModule(moduleOptions)
+    // A copy: the factory turns the object it is given into the module itself,
+    // so two instances made from one options object would be one instance.
+    const module = await createModule({ ...moduleOptions })
     for (const dir of [SYSTEM_DIR, SAVE_DIR, GAME_DIR]) module.FS.mkdirTree(dir)
     for (const [file, bytes] of Object.entries(files)) module.FS.writeFile(`${SYSTEM_DIR}/${file}`, bytes)
     for (const [file, bytes] of Object.entries(siblings)) {

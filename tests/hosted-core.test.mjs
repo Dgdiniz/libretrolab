@@ -147,3 +147,15 @@ test('summarises the state inside the module, the same for the same state', asyn
   one.runFrame()
   assert.notEqual(one.stateHash(), two.stateHash())
 })
+
+test('two instances made with the same options object are two machines', async () => {
+  const options = { print() {}, printErr() {} }
+  const make = () => HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), moduleOptions: options })
+  const one = await make()
+  const two = await make()
+  assert.notEqual(one.module, two.module)
+  one.runFrame()
+  one.runFrame()
+  assert.equal(one.frameCount, 2)
+  assert.equal(two.frameCount, 0)
+})
