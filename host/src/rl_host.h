@@ -1,0 +1,168 @@
+/*
+ * rl_host: a small libretro frontend that is linked into one core.
+ *
+ * It answers the calls a libretro core makes of its frontend (video, audio,
+ * input, environment requests) and offers the embedding program a short list
+ * of plain C functions in their place: load a game, run one frame, where the
+ * picture and the samples are, set the buttons, save and load state. One
+ * module holds one core and one game; a second instance is a second module.
+ *
+ * Every function is safe to call from the thread that owns the module and
+ * from that thread only. None of them blocks.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef RL_HOST_H
+#define RL_HOST_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The version of this list of functions. It changes when a function is
+ * removed or changes meaning; additions keep it. */
+#define RL_HOST_ABI 1
+
+#define RL_MAX_PORTS 8
+
+/* How the host answered a request the core made of it. */
+enum rl_env_result {
+   RL_ENV_ANSWERED = 1, /* the host offers what was asked */
+   RL_ENV_DECLINED = 2, /* the host knows the request and does not offer it */
+   RL_ENV_UNKNOWN  = 3  /* the host does not know the request */
+};
+
+int rl_host_abi(void);
+
+/* ---- lifetime ---------------------------------------------------------- */
+
+/* Directories the core may ask for. Either may be NULL: the request is then
+ * declined. Call before rl_init. The strings are copied. */
+void rl_set_directories(const char *system_dir, const char *save_dir);
+
+/* Installs the callbacks and initialises the core. Returns 1 on success. */
+int rl_init(void);
+
+/* 1 when the core reads a game with this file name from the file itself, so
+ * the embedding program must put the file at `path` before loading; 0 when
+ * the core takes the bytes from memory. Valid after rl_init. */
+int rl_content_needs_file(const char *path);
+
+/* Loads a game. `path` names it (the core reads the extension, and the file
+ * itself when rl_content_needs_file says so). `data` must come from rl_alloc;
+ * the host takes ownership and frees it when the game is unloaded; it may be
+ * NULL for a game the core reads from its file. Returns 1 on success. */
+int rl_load_game(void *data, size_t size, const char *path);
+
+void rl_unload_game(void);
+void rl_deinit(void);
+void rl_reset(void);
+
+void *rl_alloc(size_t size);
+void rl_free(void *pointer);
+
+/* ---- running ----------------------------------------------------------- */
+
+/* Runs exactly one frame. The picture and the samples of this frame are then
+ * readable through the functions below. */
+void rl_run_frame(void);
+
+/* Runs exactly one frame whose picture and sound nobody will look at: the
+ * core is told so and the host converts and queues nothing. The machine ends
+ * in the same state as after rl_run_frame. */
+void rl_run_frame_headless(void);
+
+uint32_t rl_frame_count(void);
+
+/* The buttons of one port for the frames that follow, one bit per RetroPad
+ * button, in the order of RETRO_DEVICE_ID_JOYPAD_*. The value is latched at
+ * the start of each frame: a change made while a frame runs applies to the
+ * next one. */
+void rl_set_input(unsigned port, uint32_t buttons);
+
+/* ---- picture ----------------------------------------------------------- */
+
+/* The last frame the core presented, as 8-bit RGBA in memory order, rows of
+ * rl_video_width() pixels with no padding. Valid until the next frame runs. */
+const uint8_t *rl_video_data(void);
+unsigned rl_video_width(void);
+unsigned rl_video_height(void);
+/* 1 when the last rl_run_frame brought a new picture, 0 when the core
+ * repeated the previous one. */
+int rl_video_fresh(void);
+/* The format the core hands frames in (enum retro_pixel_format). */
+int rl_pixel_format(void);
+
+/* ---- sound ------------------------------------------------------------- */
+
+/* The samples of the last rl_run_frame: interleaved stereo, signed 16-bit,
+ * at rl_sample_rate(). Valid until the next frame runs. */
+const int16_t *rl_audio_data(void);
+size_t rl_audio_frames(void);
+/* Sample frames the queue could not hold since the game was loaded. */
+size_t rl_audio_overflowed(void);
+
+/* ---- what the core says about itself and the game ---------------------- */
+
+const char *rl_library_name(void);
+const char *rl_library_version(void);
+const char *rl_valid_extensions(void);
+int rl_need_fullpath(void);
+double rl_fps(void);
+double rl_sample_rate(void);
+unsigned rl_base_width(void);
+unsigned rl_base_height(void);
+unsigned rl_max_width(void);
+unsigned rl_max_height(void);
+float rl_aspect_ratio(void);
+/* RETRO_REGION_NTSC or RETRO_REGION_PAL. */
+unsigned rl_region(void);
+
+/* ---- state and memory -------------------------------------------------- */
+
+size_t rl_state_size(void);
+/* Each returns 1 on success. */
+int rl_state_save(void *buffer, size_t size);
+int rl_state_load(const void *buffer, size_t size);
+
+/* A memory region the core exposes (RETRO_MEMORY_SAVE_RAM and the others).
+ * NULL and 0 when the core has none. */
+void *rl_memory_data(unsigned id);
+size_t rl_memory_size(unsigned id);
+
+/* What the core should assume about the states it is asked for
+ * (enum retro_savestate_context). The default is the normal context. */
+void rl_set_savestate_context(int context);
+
+/* ---- options ----------------------------------------------------------- */
+
+unsigned rl_option_count(void);
+const char *rl_option_key(unsigned index);
+/* The definition as the core gave it: "Description; first|second|third". */
+const char *rl_option_spec(unsigned index);
+const char *rl_option_value(unsigned index);
+/* Returns 1 when the key exists. The core sees the change on its next frame. */
+int rl_set_option(const char *key, const char *value);
+
+/* ---- what the core asked of the host ----------------------------------- */
+
+unsigned rl_env_count(void);
+unsigned rl_env_command(unsigned index);
+unsigned rl_env_calls(unsigned index);
+int rl_env_result(unsigned index);
+
+/* The last message the core asked the frontend to show, or NULL. */
+const char *rl_last_message(void);
+
+/* Log lines at or above this level are written to stderr (enum
+ * retro_log_level; the default is RETRO_LOG_WARN). */
+void rl_set_log_level(int level);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
