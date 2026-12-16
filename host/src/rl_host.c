@@ -22,12 +22,22 @@
 #define RL_API
 #endif
 
+/* Drawing with the graphics card is compiled in only where the link asks for
+ * it (RL_HOST_GPU): it brings the WebGL library into the module, which a core
+ * that draws in software has no use for. */
+#if defined(__EMSCRIPTEN__) && defined(RL_HOST_GPU)
+#define RL_GPU 1
+#include <emscripten/html5.h>
+#include <GLES3/gl3.h>
+#endif
+
 /* Room for the samples of one frame. A core at 48 kHz and 50 frames a second
  * produces 960; the rest is margin for cores that deliver in uneven bursts. */
 #define RL_AUDIO_CAPACITY 16384
 #define RL_ENV_LOG_CAPACITY 128
 #define RL_MAX_OPTIONS 256
 #define RL_MAX_CONTENT_OVERRIDES 16
+#define RL_GPU_MISSING_CAPACITY 4096
 
 struct rl_option {
    char *key;
@@ -71,6 +81,25 @@ static struct {
    unsigned frame_width;
    unsigned frame_height;
    bool frame_fresh;
+
+   /* drawing with the graphics card */
+   struct {
+      char *target;      /* the canvas, as the embedding program registered it */
+      bool active;       /* the core draws with the context it was given */
+      bool readback;     /* each picture is also read into memory */
+      bool lost;         /* the browser has taken the context away */
+      bool restored;     /* and given it back: the next frame rebuilds first */
+      unsigned restores;
+      struct retro_hw_render_callback core; /* what the core asked for */
+      char missing[RL_GPU_MISSING_CAPACITY];
+#ifdef RL_GPU
+      EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context;
+      /* Where the core draws: the target its get_current_framebuffer names. */
+      GLuint target_framebuffer, target_color, target_depth;
+      unsigned target_width, target_height;
+      unsigned canvas_width, canvas_height;
+#endif
+   } gpu;
 
    /* sound */
    int16_t audio[RL_AUDIO_CAPACITY * 2];
@@ -318,6 +347,380 @@ static bool RETRO_CALLCONV on_calendar_zone(struct retro_calendar_zone *zone)
    return true;
 }
 
+/* Room in memory for a picture of width by height pixels. */
+static bool frame_room(unsigned width, unsigned height)
+{
+   uint32_t *grown;
+   if ((size_t)width * height <= host.frame_capacity)
+      return true;
+   grown = (uint32_t *)realloc(host.frame, (size_t)width * height * sizeof(uint32_t));
+   if (!grown)
+      return false;
+   host.frame = grown;
+   host.frame_capacity = (size_t)width * height;
+   return true;
+}
+
+/* ---- drawing with the graphics card ------------------------------------- */
+
+/* A core that draws with the card asks for a context of a kind and version.
+ * The host offers WebGL 2, which is OpenGL ES 3.0: the core draws into a
+ * target of the host's (a framebuffer with a colour texture, and the depth
+ * and stencil it asked for), and each picture it presents is copied from
+ * there to the canvas, cut to the picture's size and right side up. The
+ * canvas then holds exactly the picture, which the embedding program can
+ * take as an image without knowing how the core drew it. */
+
+static bool gpu_can_offer(void)
+{
+#ifdef RL_GPU
+   return host.gpu.target != NULL;
+#else
+   return false;
+#endif
+}
+
+#ifdef RL_GPU
+/* Bytes copied into buffers by unmapping them (rl_gl.js, linked beside the
+ * graphics support). */
+extern double rl_gl_mapped_bytes(void);
+
+static bool name_listed(const char *list, const char *name)
+{
+   size_t length = strlen(name);
+   const char *at = list;
+   while ((at = strstr(at, name)) != NULL) {
+      bool starts = at == list || at[-1] == ' ';
+      bool ends = at[length] == '\0' || at[length] == ' ';
+      if (starts && ends)
+         return true;
+      at += length;
+   }
+   return false;
+}
+
+static void note_missing_function(const char *symbol)
+{
+   size_t used = strlen(host.gpu.missing);
+   size_t length = strlen(symbol);
+   if (name_listed(host.gpu.missing, symbol) || used + length + 2 > sizeof(host.gpu.missing))
+      return;
+   if (used)
+      host.gpu.missing[used++] = ' ';
+   memcpy(host.gpu.missing + used, symbol, length + 1);
+}
+
+static uintptr_t RETRO_CALLCONV on_gpu_framebuffer(void)
+{
+   return host.gpu.target_framebuffer;
+}
+
+static retro_proc_address_t RETRO_CALLCONV on_gpu_proc_address(const char *symbol)
+{
+   void *address = symbol ? emscripten_webgl_get_proc_address(symbol) : NULL;
+   if (!address && symbol)
+      note_missing_function(symbol);
+   /* In WebAssembly a function pointer is an index into the function table,
+    * the size of any other pointer. */
+   return (retro_proc_address_t)(uintptr_t)address;
+}
+
+/* Room in the target for a picture of width by height; the target only
+ * grows. It may run while a frame of the core is in progress (a core that
+ * changes its size), so what it binds is put back. */
+static bool gpu_target_room(unsigned width, unsigned height)
+{
+   GLint texture = 0, renderbuffer = 0, draw = 0, read = 0, unpack = 0;
+   GLenum status;
+   bool stencil = host.gpu.core.stencil;
+   bool depth = host.gpu.core.depth || stencil;
+
+   if (width < 1)
+      width = 1;
+   if (height < 1)
+      height = 1;
+   if (host.gpu.target_framebuffer && width <= host.gpu.target_width && height <= host.gpu.target_height)
+      return true;
+   if (width < host.gpu.target_width)
+      width = host.gpu.target_width;
+   if (height < host.gpu.target_height)
+      height = host.gpu.target_height;
+
+   glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+   glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+   glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+   /* With a buffer bound here, glTexImage2D would read the new texture's
+    * contents from it. */
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+   if (!host.gpu.target_framebuffer) {
+      glGenFramebuffers(1, &host.gpu.target_framebuffer);
+      glGenTextures(1, &host.gpu.target_color);
+      if (depth)
+         glGenRenderbuffers(1, &host.gpu.target_depth);
+   }
+   glBindTexture(GL_TEXTURE_2D, host.gpu.target_color);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   glBindFramebuffer(GL_FRAMEBUFFER, host.gpu.target_framebuffer);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, host.gpu.target_color, 0);
+   if (depth) {
+      glBindRenderbuffer(GL_RENDERBUFFER, host.gpu.target_depth);
+      glRenderbufferStorage(GL_RENDERBUFFER, stencil ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+                                GL_RENDERBUFFER, host.gpu.target_depth);
+   }
+   status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+   glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
+   glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)renderbuffer);
+   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+   glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack);
+
+   if (status != GL_FRAMEBUFFER_COMPLETE) {
+      fprintf(stderr, "[host] the drawing target of %ux%u is not usable (0x%x)\n", width, height, (unsigned)status);
+      return false;
+   }
+   host.gpu.target_width = width;
+   host.gpu.target_height = height;
+   return true;
+}
+
+/* The target's size: the largest picture the core says it may present. */
+static void gpu_follow_geometry(void)
+{
+   unsigned width = host.av.geometry.max_width, height = host.av.geometry.max_height;
+   if (!host.gpu.active || host.gpu.lost || !host.gpu.target_framebuffer)
+      return;
+   if (width < host.av.geometry.base_width)
+      width = host.av.geometry.base_width;
+   if (height < host.av.geometry.base_height)
+      height = host.av.geometry.base_height;
+   gpu_target_room(width, height);
+}
+
+/* Reverses the order of the rows of the picture in memory. */
+static void flip_rows(uint32_t *pixels, unsigned width, unsigned height)
+{
+   unsigned top, x;
+   for (top = 0; top < height / 2; top++) {
+      uint32_t *a = pixels + (size_t)top * width;
+      uint32_t *b = pixels + (size_t)(height - 1 - top) * width;
+      for (x = 0; x < width; x++) {
+         uint32_t swap = a[x];
+         a[x] = b[x];
+         b[x] = swap;
+      }
+   }
+}
+
+/* Copies the picture the core presented from the target to the canvas, and
+ * into memory when asked to. Runs inside the core's frame: what it binds is
+ * put back. */
+static void gpu_present(unsigned width, unsigned height)
+{
+   GLint draw = 0, read = 0;
+   GLboolean scissor;
+   /* The canvas's first row is its bottom one. The core's first row is its
+    * bottom one too when it draws with the bottom left origin. */
+   bool bottom_first = host.gpu.core.bottom_left_origin;
+
+   if (width > host.gpu.target_width)
+      width = host.gpu.target_width;
+   if (height > host.gpu.target_height)
+      height = host.gpu.target_height;
+   if (!width || !height)
+      return;
+   if (width != host.gpu.canvas_width || height != host.gpu.canvas_height) {
+      emscripten_set_canvas_element_size(host.gpu.target, (int)width, (int)height);
+      host.gpu.canvas_width = width;
+      host.gpu.canvas_height = height;
+   }
+
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+   scissor = glIsEnabled(GL_SCISSOR_TEST);
+   /* A blit is cut by the scissor box. */
+   if (scissor)
+      glDisable(GL_SCISSOR_TEST);
+   glBindFramebuffer(GL_READ_FRAMEBUFFER, host.gpu.target_framebuffer);
+   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+   glBlitFramebuffer(0, 0, (GLint)width, (GLint)height,
+                     0, bottom_first ? 0 : (GLint)height, (GLint)width, bottom_first ? (GLint)height : 0,
+                     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+   if (host.gpu.readback && frame_room(width, height)) {
+      GLint pack = 0, alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
+      glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+      glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+      glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+      glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
+      glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+      glPixelStorei(GL_PACK_ALIGNMENT, 4);
+      glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+      glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+      glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+      glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, host.frame);
+      glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+      glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+      glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
+      glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
+      /* Memory holds the top row first. The alpha the core left is not part
+       * of the picture. */
+      if (bottom_first)
+         flip_rows(host.frame, width, height);
+      {
+         size_t i, count = (size_t)width * height;
+         for (i = 0; i < count; i++)
+            host.frame[i] |= 0xff000000u;
+      }
+   }
+
+   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+   glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+   if (scissor)
+      glEnable(GL_SCISSOR_TEST);
+   host.frame_width = width;
+   host.frame_height = height;
+   host.frame_fresh = true;
+}
+
+static bool on_gpu_lost(int type, const void *reserved, void *user)
+{
+   (void)type;
+   (void)reserved;
+   (void)user;
+   host.gpu.lost = true;
+   /* Cancelling the default action is what lets the browser give it back. */
+   return true;
+}
+
+static bool on_gpu_restored(int type, const void *reserved, void *user)
+{
+   (void)type;
+   (void)reserved;
+   (void)user;
+   host.gpu.lost = false;
+   host.gpu.restored = true;
+   return true;
+}
+#endif
+
+static bool gpu_accept(struct retro_hw_render_callback *cb)
+{
+#ifdef RL_GPU
+   EmscriptenWebGLContextAttributes attributes;
+   bool es3 = cb->context_type == RETRO_HW_CONTEXT_OPENGLES3
+      || (cb->context_type == RETRO_HW_CONTEXT_OPENGLES_VERSION && cb->version_major == 3 && cb->version_minor == 0);
+   if (!host.gpu.target || !es3 || host.game_loaded)
+      return false;
+   if (!host.gpu.context) {
+      emscripten_webgl_init_context_attributes(&attributes);
+      attributes.majorVersion = 2;
+      attributes.minorVersion = 0;
+      /* The canvas only receives finished pictures: what the core draws
+       * with is in the target. */
+      attributes.alpha = false;
+      attributes.depth = false;
+      attributes.stencil = false;
+      attributes.antialias = false;
+      attributes.premultipliedAlpha = false;
+      attributes.preserveDrawingBuffer = false;
+      attributes.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
+      attributes.enableExtensionsByDefault = true;
+      host.gpu.context = emscripten_webgl_create_context(host.gpu.target, &attributes);
+      if (!host.gpu.context)
+         return false;
+      emscripten_set_webglcontextlost_callback(host.gpu.target, NULL, false, on_gpu_lost);
+      emscripten_set_webglcontextrestored_callback(host.gpu.target, NULL, false, on_gpu_restored);
+   }
+   if (emscripten_webgl_make_context_current(host.gpu.context) != EMSCRIPTEN_RESULT_SUCCESS)
+      return false;
+   cb->get_current_framebuffer = on_gpu_framebuffer;
+   cb->get_proc_address = on_gpu_proc_address;
+   host.gpu.core = *cb;
+   host.gpu.active = true;
+   return true;
+#else
+   (void)cb;
+   return false;
+#endif
+}
+
+/* Once the game is loaded: the target, and the core's own objects on the
+ * card. libretro has a core build those only when context_reset is called. */
+static void gpu_start(void)
+{
+#ifdef RL_GPU
+   host.gpu.target_width = 0;
+   host.gpu.target_height = 0;
+   host.gpu.canvas_width = 0;
+   host.gpu.canvas_height = 0;
+   if (!gpu_target_room(host.av.geometry.max_width > host.av.geometry.base_width ? host.av.geometry.max_width : host.av.geometry.base_width,
+                        host.av.geometry.max_height > host.av.geometry.base_height ? host.av.geometry.max_height : host.av.geometry.base_height))
+      return;
+   if (host.gpu.core.context_reset)
+      host.gpu.core.context_reset();
+#endif
+}
+
+#ifdef RL_GPU
+/* The browser gave the context back with nothing on the card: the core's
+ * objects and the host's target went with the old one. */
+static void gpu_rebuild(void)
+{
+   host.gpu.restored = false;
+   host.gpu.restores++;
+   if (host.gpu.core.context_destroy)
+      host.gpu.core.context_destroy();
+   /* The extensions a context turned on are off again in a context given
+    * back. */
+   EM_ASM({
+      var context = GL.contexts[$0];
+      if (context) {
+         context.initExtensionsDone = false;
+         GL.initExtensions(context);
+      }
+   }, host.gpu.context);
+   host.gpu.target_framebuffer = 0;
+   host.gpu.target_color = 0;
+   host.gpu.target_depth = 0;
+   gpu_start();
+}
+#endif
+
+static void gpu_stop(void)
+{
+#ifdef RL_GPU
+   if (!host.gpu.active)
+      return;
+   if (host.gpu.core.context_destroy)
+      host.gpu.core.context_destroy();
+   if (!host.gpu.lost) {
+      if (host.gpu.target_framebuffer)
+         glDeleteFramebuffers(1, &host.gpu.target_framebuffer);
+      if (host.gpu.target_color)
+         glDeleteTextures(1, &host.gpu.target_color);
+      if (host.gpu.target_depth)
+         glDeleteRenderbuffers(1, &host.gpu.target_depth);
+   }
+   host.gpu.target_framebuffer = 0;
+   host.gpu.target_color = 0;
+   host.gpu.target_depth = 0;
+   host.gpu.target_width = 0;
+   host.gpu.target_height = 0;
+   host.gpu.restored = false;
+#endif
+   host.gpu.active = false;
+   memset(&host.gpu.core, 0, sizeof(host.gpu.core));
+}
+
 static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
 {
    switch (command) {
@@ -399,10 +802,33 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
 
       case RETRO_ENVIRONMENT_SET_GEOMETRY:
          host.av.geometry = *(const struct retro_game_geometry *)data;
+#ifdef RL_GPU
+         gpu_follow_geometry();
+#endif
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
          host.av = *(const struct retro_system_av_info *)data;
+#ifdef RL_GPU
+         gpu_follow_geometry();
+#endif
          return ANSWERED(command);
+
+      /* The graphics card: OpenGL ES 3.0, over WebGL 2, when the embedding
+       * program gave a canvas for it. */
+      case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
+         if (!gpu_can_offer())
+            return DECLINED(command);
+         *(unsigned *)data = RETRO_HW_CONTEXT_OPENGLES3;
+         return ANSWERED(command);
+      case RETRO_ENVIRONMENT_SET_HW_RENDER:
+         return gpu_accept((struct retro_hw_render_callback *)data) ? ANSWERED(command) : DECLINED(command);
+      /* Vulkan and Direct3D, and a context shared with threads of the
+       * core's: none offered. */
+      case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
+      case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+      case RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT:
+      case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
+         return DECLINED(command);
 
       case RETRO_ENVIRONMENT_SET_MESSAGE:
          replace_string(&host.message, ((const struct retro_message *)data)->msg);
@@ -458,8 +884,6 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_GET_USERNAME:
       case RETRO_ENVIRONMENT_GET_OVERSCAN:
       case RETRO_ENVIRONMENT_GET_LIBRETRO_PATH:
-      case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
-      case RETRO_ENVIRONMENT_SET_HW_RENDER:
       case RETRO_ENVIRONMENT_SET_ROTATION:
       case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
       case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK:
@@ -500,15 +924,18 @@ static void RETRO_CALLCONV on_video(const void *data, unsigned width, unsigned h
    uint32_t *out;
 
    /* A NULL frame repeats the previous picture. */
-   if (!host.presenting || !data || data == RETRO_HW_FRAME_BUFFER_VALID)
+   if (!host.presenting || !data)
       return;
-   if ((size_t)width * height > host.frame_capacity) {
-      uint32_t *grown = (uint32_t *)realloc(host.frame, (size_t)width * height * sizeof(uint32_t));
-      if (!grown)
-         return;
-      host.frame = grown;
-      host.frame_capacity = (size_t)width * height;
+   /* A picture the core drew on the card, in the target it was given. */
+   if (data == RETRO_HW_FRAME_BUFFER_VALID) {
+#ifdef RL_GPU
+      if (host.gpu.active && !host.gpu.lost && host.gpu.target_framebuffer)
+         gpu_present(width, height);
+#endif
+      return;
    }
+   if (!frame_room(width, height))
+      return;
    out = host.frame;
 
    /* Each output pixel is R, G, B, A in memory order. */
@@ -687,11 +1114,17 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
    host.game_ext.persistent_data = !from_file;
 
    if (!retro_load_game(&game)) {
+      /* A core that asked for a context and then gave up the game never got
+       * to build anything on the card. */
+      host.gpu.active = false;
+      memset(&host.gpu.core, 0, sizeof(host.gpu.core));
       forget_game();
       return 0;
    }
    memset(&host.av, 0, sizeof(host.av));
    retro_get_system_av_info(&host.av);
+   if (host.gpu.active)
+      gpu_start();
    for (port = 0; port < 2; port++)
       retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
    host.frame_count = 0;
@@ -706,6 +1139,9 @@ RL_API void rl_unload_game(void)
 {
    if (!host.game_loaded)
       return;
+   /* The core lets go of what it has on the card before the game goes, as
+    * RetroArch has it do. */
+   gpu_stop();
    retro_unload_game();
    forget_game();
    host.game_loaded = false;
@@ -742,6 +1178,10 @@ static void run_one(bool presenting, enum retro_execution_phase phase)
 {
    if (!host.game_loaded)
       return;
+#ifdef RL_GPU
+   if (host.gpu.restored)
+      gpu_rebuild();
+#endif
    memcpy(host.input_latched, host.input_next, sizeof(host.input_latched));
    host.presenting = presenting;
    host.phase = phase;
@@ -830,6 +1270,55 @@ RL_API int rl_video_fresh(void)
 RL_API int rl_pixel_format(void)
 {
    return (int)host.pixel_format;
+}
+
+/* ---- drawing with the graphics card ------------------------------------- */
+
+RL_API int rl_gpu_offer(const char *target)
+{
+#ifdef RL_GPU
+   if (!target || !*target || host.game_loaded)
+      return 0;
+   replace_string(&host.gpu.target, target);
+   return host.gpu.target ? 1 : 0;
+#else
+   (void)target;
+   return 0;
+#endif
+}
+
+RL_API int rl_gpu_active(void)
+{
+   return host.gpu.active ? 1 : 0;
+}
+
+RL_API void rl_gpu_set_readback(int enabled)
+{
+   host.gpu.readback = enabled != 0;
+}
+
+RL_API int rl_gpu_lost(void)
+{
+   return host.gpu.lost ? 1 : 0;
+}
+
+RL_API unsigned rl_gpu_restores(void)
+{
+   return host.gpu.restores;
+}
+
+RL_API const char *rl_gpu_missing_functions(void)
+{
+   return host.gpu.missing;
+}
+
+RL_API double rl_gpu_mapped_bytes(void)
+{
+#ifdef RL_GPU
+   return rl_gl_mapped_bytes();
+#else
+   return 0;
+#endif
 }
 
 RL_API const int16_t *rl_audio_data(void)

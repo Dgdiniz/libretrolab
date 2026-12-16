@@ -96,7 +96,9 @@ void rl_set_input(unsigned port, uint32_t buttons);
 /* ---- picture ----------------------------------------------------------- */
 
 /* The last frame the core presented, as 8-bit RGBA in memory order, rows of
- * rl_video_width() pixels with no padding. Valid until the next frame runs. */
+ * rl_video_width() pixels with no padding. Valid until the next frame runs.
+ * A core that draws with the graphics card leaves its picture on the canvas
+ * instead (see rl_gpu_set_readback). */
 const uint8_t *rl_video_data(void);
 unsigned rl_video_width(void);
 unsigned rl_video_height(void);
@@ -105,6 +107,49 @@ unsigned rl_video_height(void);
 int rl_video_fresh(void);
 /* The format the core hands frames in (enum retro_pixel_format). */
 int rl_pixel_format(void);
+
+/* ---- drawing with the graphics card ------------------------------------ */
+
+/* A core that draws with OpenGL ES 3.0 is offered a WebGL 2 context on the
+ * canvas the embedding program registered in the module's
+ * specialHTMLTargets under `target` ("!rl-gpu", for instance). Call before
+ * rl_load_game; the string is copied. Without this call, and in a module
+ * linked without the graphics support (RL_HOST_GPU), a core asking for a
+ * context is refused: it then draws in software, or not at all. Returns 1
+ * when the module can offer one. */
+int rl_gpu_offer(const char *target);
+
+/* 1 when the core draws with the context it was offered. Valid after
+ * rl_load_game. */
+int rl_gpu_active(void);
+
+/* While the core draws with the context, each picture it presents is copied
+ * to the canvas, which then holds rl_video_width() by rl_video_height()
+ * pixels, right side up, until the next frame runs; rl_video_data is not
+ * written. With 1, the picture is also read back into memory, where
+ * rl_video_data finds it as it would for a core that draws in software: it
+ * costs a read from the graphics card every frame, and is what a test that
+ * compares pictures uses. 0 by default. */
+void rl_gpu_set_readback(int enabled);
+
+/* 1 while the browser has taken the context away. Frames still run, and
+ * nothing is drawn. When the browser gives it back, the next frame first
+ * asks the core to rebuild what it had on the card. */
+int rl_gpu_lost(void);
+
+/* How many times the context came back after being lost. */
+unsigned rl_gpu_restores(void);
+
+/* Names of the functions the core asked for that this browser does not
+ * offer, separated by spaces; "" when none was missing. A core usually asks
+ * for many it can do without. */
+const char *rl_gpu_missing_functions(void);
+
+/* Bytes the core has copied into buffers on the card by mapping them, since
+ * the module started. WebGL has no mapped buffers: each map is memory of the
+ * module's, copied whole when it is unmapped, and a core that maps more than
+ * it writes pays for the rest. */
+double rl_gpu_mapped_bytes(void);
 
 /* ---- sound ------------------------------------------------------------- */
 

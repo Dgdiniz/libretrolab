@@ -21,7 +21,20 @@ What the host tells a core, beyond the basics:
 - what kind of state is being taken: one that is kept, or one taken and
   loaded back within the same run, as rollback does;
 - the calendar clock the game starts from, which the page gives and may
-  hold, so the two sides of a netplay session start with the same clock.
+  hold, so the two sides of a netplay session start with the same clock;
+- for a core that draws with the graphics card, a WebGL 2 context (OpenGL
+  ES 3.0) on a canvas the page gives: the core draws into a target of the
+  host's, and each picture it presents is copied to the canvas at the
+  picture's size, right side up, where the page takes it as an image; the
+  host can also read it back into memory. A context the browser takes away
+  is noticed, and when it comes back the core is asked to rebuild what it
+  had on the card.
+
+A module for such a core is linked with `-DRL_HOST_GPU --js-library
+host/src/rl_gl.js -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
+-sFULL_ES3=1`, and exports `specialHTMLTargets` and `GL` with the other
+runtime methods. `host/src/rl_gl.js` replaces Emscripten's buffer mapping,
+which refuses a write-only map that a driver accepts.
 
 `host/include/libretro.h` is the libretro header, unchanged; its README says
 which commit.

@@ -19,6 +19,9 @@ const AUDIO_QUEUE_SAMPLES = 65536
 /** What becomes of the machine a frame leaves (enum retro_execution_phase). */
 const PHASES = { retained: 0, replay: 1, speculative: 2 }
 
+/** The name the canvas for the graphics card is registered under in the module. */
+const GPU_TARGET = '!rl-gpu'
+
 /**
  * The calendar clock of this computer, as a core that emulates a clock is
  * given it: the time now, the local offset from UTC, and the zone.
@@ -73,8 +76,16 @@ export class HostedCore {
    *   module's file system without a copy: the caller must not use those
    *   arrays afterwards. A disc image is hundreds of megabytes, and a second
    *   copy of it is what a page runs out of memory on.
+   *
+   *   `gpuCanvas` is a canvas (or an OffscreenCanvas) a core that draws with
+   *   the graphics card may take a WebGL 2 context on. It belongs to this
+   *   instance for its life: a context stays on its canvas. Each picture
+   *   the core draws there is left on that canvas, at the picture's size
+   *   (`picture.width` by `picture.height`), right side up, until the next
+   *   frame runs. A module linked without that support, or a core that
+   *   draws in software, leaves the canvas alone.
    */
-  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, drawFramesRunAgain = false, moduleOptions = {} }) {
+  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, drawFramesRunAgain = false, gpuCanvas = null, moduleOptions = {} }) {
     // A copy: the factory turns the object it is given into the module itself,
     // so two instances made from one options object would be one instance.
     const module = await createModule({ ...moduleOptions })
@@ -84,6 +95,12 @@ export class HostedCore {
       module.FS.writeFile(`${GAME_DIR}/${file}`, bytes, { canOwn: true })
     }
     module._rl_set_directories(module.stringToNewUTF8(SYSTEM_DIR), module.stringToNewUTF8(SAVE_DIR))
+    if (gpuCanvas && module.specialHTMLTargets && module._rl_gpu_offer) {
+      module.specialHTMLTargets[GPU_TARGET] = gpuCanvas
+      const target = module.stringToNewUTF8(GPU_TARGET)
+      module._rl_gpu_offer(target)
+      module._rl_free(target)
+    }
     if (clock !== false) {
       const own = clockOfThisComputer()
       const startMs = clock?.startMs ?? own.startMs
@@ -220,6 +237,45 @@ export class HostedCore {
   pictureBytes() {
     const { pointer, length } = this.picture
     return this.module.HEAPU8.subarray(pointer, pointer + length)
+  }
+
+  // ---- drawing with the graphics card -------------------------------------
+
+  /** Whether the core draws with the graphics card, on the canvas it was given. */
+  get gpuActive() {
+    return !!this.module._rl_gpu_active?.()
+  }
+
+  /** Whether the browser has taken the context away: frames run, nothing is drawn. */
+  get gpuLost() {
+    return !!this.module._rl_gpu_lost?.()
+  }
+
+  /** How many times the context came back after being lost. */
+  get gpuRestores() {
+    return this.module._rl_gpu_restores?.() ?? 0
+  }
+
+  /** Bytes the core copied into buffers on the card by mapping them, since the module started. */
+  get gpuMappedBytes() {
+    return this.module._rl_gpu_mapped_bytes?.() ?? 0
+  }
+
+  /** The functions the core asked for that this browser does not offer. */
+  get gpuMissingFunctions() {
+    const m = this.module
+    const at = m._rl_gpu_missing_functions?.()
+    const list = at ? m.UTF8ToString(at) : ''
+    return list ? list.split(' ') : []
+  }
+
+  /**
+   * With true, each picture drawn on the card is also read back into memory,
+   * where `picture` and `pictureBytes()` find it, at the cost of a read from
+   * the card every frame.
+   */
+  setGpuReadback(enabled) {
+    this.module._rl_gpu_set_readback?.(enabled ? 1 : 0)
   }
 
   // ---- sound -------------------------------------------------------------
