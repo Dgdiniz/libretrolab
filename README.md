@@ -52,6 +52,12 @@ which commit.
   for netplay: one instance plays a match straight through, another plays
   it the way rollback does, and the two must reach the same state and give
   the same pictures and samples.
+- `tests/fingerprint.mjs` takes a core's fingerprint with a game: the
+  machine state and the picture at fixed frames of a scripted match, from a
+  fixed clock. `tests/fingerprint-core.mjs` holds the script and uses
+  nothing of Node, so a page runs the same code: two places whose
+  fingerprints agree run the build the same way, which is what a netplay
+  session between them needs. `--compare` says where two first part.
 
 With the Emscripten tools on the path:
 
