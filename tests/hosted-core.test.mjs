@@ -193,13 +193,26 @@ test('two instances made with the same options object are two machines', async (
 
 test('options given when an instance is made are the ones the core reads', async (t) => {
   const plain = await boot()
-  // An option with a second value to choose, whatever the core is.
-  const choice = plain.options
+  // An option with a second value to choose, whatever the core is. A second
+  // value may ask for a file that is not at hand (another console's BIOS,
+  // say), and then the core refuses the game: the next option is tried.
+  const choices = plain.options
     .map((o) => ({ ...o, values: (o.spec ?? '').split('; ').slice(1).join('; ').split('|') }))
-    .find((o) => o.values.length > 1 && o.values[0] === o.value)
-  if (!choice) return t.skip('the core declares no option with a second value')
-  const other = choice.values[1]
-  const set = await boot({ options: [[choice.key, other]] })
+    .filter((o) => o.values.length > 1 && o.values[0] === o.value)
+  if (!choices.length) return t.skip('the core declares no option with a second value')
+  let choice, other, set
+  for (const candidate of choices) {
+    try {
+      set = await boot({ options: [[candidate.key, candidate.values[1]]] })
+    } catch (error) {
+      if (/refused the game/.test(String(error))) continue
+      throw error
+    }
+    choice = candidate
+    other = candidate.values[1]
+    break
+  }
+  if (!choice) return t.skip('every option with a second value makes the core refuse this game')
   assert.equal(set.options.find((o) => o.key === choice.key).value, other)
   // The instance made without it keeps the core's own value.
   assert.equal(plain.options.find((o) => o.key === choice.key).value, choice.value)
