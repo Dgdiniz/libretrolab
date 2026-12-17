@@ -24,10 +24,14 @@ const files = Object.fromEntries(
   (process.env.RL_SYSTEM ?? '').split(',').filter(Boolean).map((path) => [basename(path), readFileSync(resolve(path))]),
 )
 const INPUT_FRAMES = Number(process.env.RL_INPUT_FRAMES ?? '40')
+// Every instance is given one calendar clock, held: a core with a clock of
+// its own (the Neo Geo Pocket's) takes the hour when the game loads, and two
+// instances made either side of a second would otherwise be two machines.
+const CLOCK = { startMs: Date.UTC(2026, 0, 1, 12, 0, 0), utcOffsetSeconds: 0, held: true }
 // A copy for each instance: the wrapper hands a game read as a file to the
 // module without copying it, so the bytes belong to that module from then on.
 const boot = (extra = {}) =>
-  HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), files, ...extra })
+  HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), files, clock: CLOCK, ...extra })
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 /** A core state inside the container RetroArch writes around one. */
