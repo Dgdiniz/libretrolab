@@ -2,11 +2,14 @@
 //
 // usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3]
 //          [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states]
-//          [--draw-again]
+//          [--draw-again] [--hold <button>]...
 //          [--system <file>]... [--option key=value]... [--json <report.json>]
 //
 // --system places a file in the core's system directory (a BIOS the core
 // needs); --option sets one of the core's options before the game loads.
+// --hold adds a button to the ones the players press (select, l, r, l2, r2,
+// l3, r3): the test leaves them out, and a core whose own frontend acts on
+// one of them (a button that turns the screen) is checked with it.
 //
 // One instance runs straight through with the inputs of two players. A second
 // instance plays the same match the way rollback does: it does not know one
@@ -53,7 +56,7 @@ import { pathToFileURL } from 'node:url'
 import { HostedCore } from '../host/web/hosted-core.mjs'
 
 const args = process.argv.slice(2)
-const VALUED = new Set(['--frames', '--seeds', '--max-lag', '--checkpoint', '--window', '--late-port', '--json', '--system', '--option'])
+const VALUED = new Set(['--frames', '--seeds', '--max-lag', '--checkpoint', '--window', '--late-port', '--json', '--system', '--option', '--hold'])
 const positional = args.filter((a, i) => !a.startsWith('--') && !VALUED.has(args[i - 1]))
 const every = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []))
 const option = (name, fallback) => {
@@ -61,7 +64,7 @@ const option = (name, fallback) => {
   return at >= 0 ? args[at + 1] : fallback
 }
 if (positional.length < 2) {
-  console.error('usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3] [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states] [--json <report.json>]')
+  console.error('usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3] [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states] [--draw-again] [--hold <button>]... [--json <report.json>]')
   process.exit(2)
 }
 const [modulePath, gamePath] = positional.map((p) => resolve(p))
@@ -99,8 +102,17 @@ function generator(seed) {
   }
 }
 
-// RetroPad bits a player may hold: the pad, the four face buttons, Start.
+// RetroPad bits a player may hold: the pad, the four face buttons, Start,
+// and the buttons --hold adds.
+const EXTRA_BUTTONS = { select: 1 << 2, l: 1 << 10, r: 1 << 11, l2: 1 << 12, r2: 1 << 13, l3: 1 << 14, r3: 1 << 15 }
 const HELD = [1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 0, 1 << 8, 1 << 1, 1 << 9, 1 << 3]
+for (const name of every('hold')) {
+  if (!(name in EXTRA_BUTTONS)) {
+    console.error(`--hold takes one of ${Object.keys(EXTRA_BUTTONS).join(', ')}`)
+    process.exit(2)
+  }
+  HELD.push(EXTRA_BUTTONS[name])
+}
 
 /** What one player holds at each frame: buttons change every few frames. */
 function inputsOf(next, frames) {
