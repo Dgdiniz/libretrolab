@@ -54,6 +54,11 @@ test('reports what the core says about itself', async () => {
 
 test('a frame brings a picture and its samples', async () => {
   const core = await boot()
+  // A core may start its machine part way through a frame (mGBA starts the
+  // GBA at line 126 when no BIOS runs), so its first frame can bring only
+  // part of a frame's samples: the count starts at the second.
+  core.runFrame()
+  core.takeAudio(1 << 20)
   // A core may change its sample rate as the game runs (mGBA does when the
   // game sets its sound resolution): each frame is expected to bring what
   // the rate it began with gives, and the frame of a change may bring
