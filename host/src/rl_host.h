@@ -241,6 +241,29 @@ const char *rl_option_value(unsigned index);
 /* Returns 1 when the key exists. The core sees the change on its next frame. */
 int rl_set_option(const char *key, const char *value);
 
+/* ---- discs ------------------------------------------------------------- */
+
+/* A core that holds several discs (a playlist names them) gives the host its
+ * disc interface; with none, each of these says so and does nothing. */
+
+/* How many discs the core holds; 0 for a core with no disc interface. */
+unsigned rl_disc_count(void);
+/* The disc in the drive, from 0; -1 for a core with no disc interface. */
+int rl_disc_index(void);
+/* 1 while the drive's tray is open. */
+int rl_disc_ejected(void);
+/* Puts disc `index` (from 0) in the drive as a player does: the tray opens,
+ * the disc changes, the tray closes. A loaded game only. Returns 1 when the
+ * core took the disc. */
+int rl_disc_swap(unsigned index);
+/* 1 when the core can be told, before its game loads, the disc to start on. */
+int rl_disc_can_start_on(void);
+/* Names the disc the next rl_load_game starts on: its index (from 0) and its
+ * path, which the core checks against the playlist. Returns 1 when the core
+ * can take it; with 0, the embedding program swaps once the game is loaded.
+ * The path is copied. */
+int rl_disc_set_initial(unsigned index, const char *path);
+
 /* ---- what the core asked of the host ----------------------------------- */
 
 unsigned rl_env_count(void);

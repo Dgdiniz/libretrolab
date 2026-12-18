@@ -130,6 +130,16 @@ static struct {
    struct rl_env_entry env[RL_ENV_LOG_CAPACITY];
    unsigned env_count;
 
+   /* the core's disc interface, when it gave one */
+   struct {
+      bool given;    /* a disc interface, basic or extended */
+      bool extended; /* the extended one, which can be told the disc to start on */
+      struct retro_disk_control_ext_callback core; /* a basic one fills its first part */
+      bool initial_pending;
+      unsigned initial_index;
+      char *initial_path;
+   } disc;
+
    /* the calendar clock */
    bool clock_set;
    bool clock_held;
@@ -849,6 +859,32 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          *(const struct retro_game_info_ext **)data = &host.game_ext;
          return ANSWERED(command);
 
+      /* Discs: the embedding program swaps them through rl_disc_swap, and
+       * names the one to start on through rl_disc_set_initial. */
+      case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION:
+         *(unsigned *)data = 1;
+         return ANSWERED(command);
+      case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE:
+      {
+         const struct retro_disk_control_callback *basic = data;
+         memset(&host.disc.core, 0, sizeof(host.disc.core));
+         host.disc.core.set_eject_state = basic->set_eject_state;
+         host.disc.core.get_eject_state = basic->get_eject_state;
+         host.disc.core.get_image_index = basic->get_image_index;
+         host.disc.core.set_image_index = basic->set_image_index;
+         host.disc.core.get_num_images = basic->get_num_images;
+         host.disc.core.replace_image_index = basic->replace_image_index;
+         host.disc.core.add_image_index = basic->add_image_index;
+         host.disc.given = true;
+         host.disc.extended = false;
+         return ANSWERED(command);
+      }
+      case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE:
+         host.disc.core = *(const struct retro_disk_control_ext_callback *)data;
+         host.disc.given = true;
+         host.disc.extended = true;
+         return ANSWERED(command);
+
       /* Descriptions the host has no use for yet: accepted, so the core goes
        * on as it would under any frontend. */
       case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
@@ -889,9 +925,6 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
-      case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE:
-      case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION:
-      case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE:
       case RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK:
       case RETRO_ENVIRONMENT_GET_THROTTLE_STATE:
       case RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE:
@@ -1061,6 +1094,7 @@ static void forget_game(void)
    replace_string(&host.game_name, NULL);
    replace_string(&host.game_extension, NULL);
    memset(&host.game_ext, 0, sizeof(host.game_ext));
+   replace_string(&host.disc.initial_path, NULL);
 }
 
 static bool needs_file(const char *extension)
@@ -1113,6 +1147,13 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
    /* The bytes stay where they are until the game is unloaded. */
    host.game_ext.persistent_data = !from_file;
 
+   /* The disc to start on, for a core that is told it before its game
+    * loads; asked for once, it goes with this load either way. The path
+    * stays until the game goes: a core may read it as the game loads. */
+   if (host.disc.initial_pending && host.disc.extended && host.disc.core.set_initial_image)
+      host.disc.core.set_initial_image(host.disc.initial_index, host.disc.initial_path);
+   host.disc.initial_pending = false;
+
    if (!retro_load_game(&game)) {
       /* A core that asked for a context and then gave up the game never got
        * to build anything on the card. */
@@ -1154,6 +1195,9 @@ RL_API void rl_deinit(void)
       return;
    retro_deinit();
    host.initialized = false;
+   /* The core's disc functions go with it. */
+   replace_string(&host.disc.initial_path, NULL);
+   memset(&host.disc, 0, sizeof(host.disc));
 }
 
 RL_API void rl_reset(void)
@@ -1508,6 +1552,61 @@ RL_API int rl_set_option(const char *key, const char *value)
    }
    replace_string(&option->value, value);
    host.options_changed = true;
+   return 1;
+}
+
+/* ---- discs -------------------------------------------------------------- */
+
+RL_API unsigned rl_disc_count(void)
+{
+   if (!host.disc.given || !host.disc.core.get_num_images)
+      return 0;
+   return host.disc.core.get_num_images();
+}
+
+RL_API int rl_disc_index(void)
+{
+   if (!host.disc.given || !host.disc.core.get_image_index)
+      return -1;
+   return (int)host.disc.core.get_image_index();
+}
+
+RL_API int rl_disc_ejected(void)
+{
+   if (!host.disc.given || !host.disc.core.get_eject_state)
+      return 0;
+   return host.disc.core.get_eject_state() ? 1 : 0;
+}
+
+RL_API int rl_disc_swap(unsigned index)
+{
+   struct retro_disk_control_ext_callback *core = &host.disc.core;
+   if (!host.game_loaded || !host.disc.given || !core->set_eject_state || !core->set_image_index)
+      return 0;
+   if (core->get_num_images && index >= core->get_num_images())
+      return 0;
+   /* As a player does it: the tray opens, the disc changes, the tray closes. */
+   if (!(core->get_eject_state && core->get_eject_state()) && !core->set_eject_state(true))
+      return 0;
+   if (!core->set_image_index(index)) {
+      core->set_eject_state(false);
+      return 0;
+   }
+   return core->set_eject_state(false) ? 1 : 0;
+}
+
+RL_API int rl_disc_can_start_on(void)
+{
+   return host.disc.extended && host.disc.core.set_initial_image ? 1 : 0;
+}
+
+RL_API int rl_disc_set_initial(unsigned index, const char *path)
+{
+   if (!rl_disc_can_start_on() || !path)
+      return 0;
+   host.disc.initial_index = index;
+   replace_string(&host.disc.initial_path, path);
+   host.disc.initial_pending = true;
    return 1;
 }
 

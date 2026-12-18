@@ -10,7 +10,8 @@
  *
  * Its machine is a frame counter, a shift register the buttons of two ports
  * move, and a clock that starts at the time the frontend gives and advances
- * by emulated time. The picture and the samples are functions of the
+ * by emulated time. It holds three discs, which the frontend may swap and
+ * name the first of. The picture and the samples are functions of the
  * machine, so two instances in the same state show and play the same.
  *
  * SPDX-License-Identifier: MIT
@@ -51,6 +52,9 @@ enum answer {
    ANSWER_PICTURES,            /* pictures handed to the frontend */
    ANSWER_SAMPLE_BATCHES,      /* batches of samples handed to the frontend */
    ANSWER_BITMASKS,            /* the frontend gives the buttons as one mask */
+   ANSWER_DISC_INTERFACE,      /* the disc interface version offered, plus one; 0 for none */
+   ANSWER_DISC_INITIAL,        /* the disc to start on, plus one, as told before the load */
+   ANSWER_DISC_TRAY_MOVES,     /* times the tray was opened or closed */
    ANSWER_COUNT
 };
 
@@ -75,6 +79,50 @@ static retro_input_poll_t input_poll;
 static retro_input_state_t input_state;
 
 static struct retro_calendar_time_interface calendar;
+
+#define DISCS 3
+static struct {
+   unsigned index;
+   bool ejected;
+   bool initial_told;
+   unsigned initial;
+} disc;
+
+static bool RETRO_CALLCONV disc_set_eject(bool ejected)
+{
+   if (ejected != disc.ejected)
+      answers.value[ANSWER_DISC_TRAY_MOVES]++;
+   disc.ejected = ejected;
+   return true;
+}
+static bool RETRO_CALLCONV disc_get_eject(void) { return disc.ejected; }
+static unsigned RETRO_CALLCONV disc_get_index(void) { return disc.index; }
+static bool RETRO_CALLCONV disc_set_index(unsigned index)
+{
+   /* A real drive takes a disc only with its tray open. */
+   if (!disc.ejected || index >= DISCS)
+      return false;
+   disc.index = index;
+   return true;
+}
+static unsigned RETRO_CALLCONV disc_count(void) { return DISCS; }
+static bool RETRO_CALLCONV disc_replace(unsigned index, const struct retro_game_info *info)
+{
+   (void)info;
+   return index < DISCS;
+}
+static bool RETRO_CALLCONV disc_add(void) { return false; }
+static bool RETRO_CALLCONV disc_set_initial(unsigned index, const char *path)
+{
+   if (index >= DISCS || !path)
+      return false;
+   disc.initial_told = true;
+   disc.initial = index;
+   answers.value[ANSWER_DISC_INITIAL] = index + 1;
+   return true;
+}
+static bool RETRO_CALLCONV disc_path(unsigned index, char *path, size_t length) { return false; }
+static bool RETRO_CALLCONV disc_label(unsigned index, char *label, size_t length) { return false; }
 static uint32_t picture[WIDTH * HEIGHT];
 static int16_t samples[SAMPLES_PER_FRAME * 2];
 static uint32_t seed;
@@ -112,6 +160,27 @@ void retro_init(void)
    lifetime.release = on_release;
    answers.value[ANSWER_LIFETIME_ACCEPTED] =
       environment(RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME, &lifetime) ? 1 : 0;
+
+   /* The discs, through the extended interface where the frontend has it. */
+   {
+      unsigned version = 0;
+      struct retro_disk_control_ext_callback ext = {
+         disc_set_eject, disc_get_eject, disc_get_index, disc_set_index, disc_count,
+         disc_replace, disc_add, disc_set_initial, disc_path, disc_label
+      };
+      memset(&disc, 0, sizeof(disc));
+      if (environment(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &version) && version >= 1) {
+         if (environment(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &ext))
+            answers.value[ANSWER_DISC_INTERFACE] = version + 1;
+      } else {
+         struct retro_disk_control_callback basic = {
+            disc_set_eject, disc_get_eject, disc_get_index, disc_set_index, disc_count,
+            disc_replace, disc_add
+         };
+         if (environment(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &basic))
+            answers.value[ANSWER_DISC_INTERFACE] = 1;
+      }
+   }
 }
 
 void retro_deinit(void) {}
@@ -196,6 +265,8 @@ bool retro_load_game(const struct retro_game_info *game)
    machine.clock_low = (uint32_t)((uint64_t)local & 0xffffffffu);
    machine.clock_high = (uint32_t)((uint64_t)local >> 32);
    start_machine();
+   /* The game starts on the disc the frontend named, as a disc core does. */
+   disc.index = disc.initial_told ? disc.initial : 0;
    return true;
 }
 

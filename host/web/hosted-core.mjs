@@ -84,8 +84,13 @@ export class HostedCore {
    *   (`picture.width` by `picture.height`), right side up, until the next
    *   frame runs. A module linked without that support, or a core that
    *   draws in software, leaves the canvas alone.
+   *
+   *   `startDisc` is, for a game whose playlist names several discs, the
+   *   disc to start on: `{ index, file }`, from 0, and the disc's file name
+   *   among the siblings. A core that can be told it before the game loads
+   *   is told it; one that cannot has the disc swapped in once it has.
    */
-  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, drawFramesRunAgain = false, gpuCanvas = null, moduleOptions = {} }) {
+  static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, drawFramesRunAgain = false, gpuCanvas = null, moduleOptions = {}, startDisc = null }) {
     // A copy: the factory turns the object it is given into the module itself,
     // so two instances made from one options object would be one instance.
     const module = await createModule({ ...moduleOptions })
@@ -124,6 +129,13 @@ export class HostedCore {
       if (!taken) throw new Error(`the host has no room left for the option ${key}`)
     }
 
+    let swapAfterLoad = null
+    if (startDisc && startDisc.index > 0) {
+      const discPath = module.stringToNewUTF8(`${GAME_DIR}/${startDisc.file}`)
+      if (!module._rl_disc_set_initial(startDisc.index, discPath)) swapAfterLoad = startDisc.index
+      module._rl_free(discPath)
+    }
+
     // The core says, per kind of file, whether it wants the bytes or the file.
     const path = `${GAME_DIR}/${name}`
     const pathPointer = module.stringToNewUTF8(path)
@@ -137,7 +149,9 @@ export class HostedCore {
       loaded = module._rl_load_game(data, game.length, pathPointer)
     }
     if (!loaded) throw new Error(`the core refused the game ${name}`)
-    return new HostedCore(module, { drawFramesRunAgain })
+    const core = new HostedCore(module, { drawFramesRunAgain })
+    if (swapAfterLoad !== null) core.swapDisc(swapAfterLoad)
+    return core
   }
 
   constructor(module, { drawFramesRunAgain = false } = {}) {
@@ -380,6 +394,31 @@ export class HostedCore {
     const size = m._rl_memory_size(id)
     const at = m._rl_memory_data(id)
     return at && size ? m.HEAPU8.subarray(at, at + size) : null
+  }
+
+  // ---- discs -------------------------------------------------------------
+
+  /** How many discs the core holds: 0 for a core with no disc interface. */
+  get discCount() {
+    return this.module._rl_disc_count()
+  }
+
+  /** The disc in the drive, from 0; -1 for a core with no disc interface. */
+  get disc() {
+    return this.module._rl_disc_index()
+  }
+
+  /** Whether the drive's tray is open. */
+  get discEjected() {
+    return !!this.module._rl_disc_ejected()
+  }
+
+  /**
+   * Puts disc `index` (from 0) in the drive, as a player does: the tray
+   * opens, the disc changes, the tray closes. Whether the core took it.
+   */
+  swapDisc(index) {
+    return !!this.module._rl_disc_swap(index >>> 0)
   }
 
   // ---- options and requests ----------------------------------------------

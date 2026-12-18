@@ -18,7 +18,8 @@ const A = {
   magic: 0, avKnown: 1, av: 2, phaseKnown: 3, phase: 4, contextKnown: 5, context: 6,
   clockOffered: 7, startOk: 8, startSecLow: 9, startSecHigh: 10, startNsec: 11, startUtcOffset: 12,
   nowOk: 13, nowSecLow: 14, nowSecHigh: 15, zoneOk: 16, zoneStandardOffset: 17,
-  lifetimeAccepted: 18, pictures: 19, sampleBatches: 20, bitmasks: 21, count: 22,
+  lifetimeAccepted: 18, pictures: 19, sampleBatches: 20, bitmasks: 21,
+  discInterface: 22, discInitial: 23, discTrayMoves: 24, count: 25,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -220,4 +221,34 @@ test('a core that needs its picture gets it on the frames that are run again, an
   assert.equal(a.value(A.pictures), 2)
   // Nothing of it reached the sound queue.
   assert.equal(core.audioAvailable, 0)
+})
+
+test('a core is offered the extended disc interface, and the host counts its discs', async () => {
+  const core = await boot()
+  assert.equal(answersOf(core).value(A.discInterface), 2)
+  assert.equal(core.discCount, 3)
+  assert.equal(core.disc, 0)
+  assert.equal(core.discEjected, false)
+})
+
+test('a disc is swapped as a player does: the tray opens, the disc changes, the tray closes', async () => {
+  const core = await boot()
+  assert.equal(core.swapDisc(2), true)
+  assert.equal(core.disc, 2)
+  assert.equal(core.discEjected, false)
+  assert.equal(answersOf(core).value(A.discTrayMoves), 2)
+  // A disc the core does not hold is not swapped in, and the drive is left as it was.
+  assert.equal(core.swapDisc(3), false)
+  assert.equal(core.disc, 2)
+  assert.equal(core.discEjected, false)
+})
+
+test('the disc to start on is told to the core before its game loads', async () => {
+  const core = await boot({ startDisc: { index: 1, file: 'disc-2.probe' } })
+  assert.equal(answersOf(core).value(A.discInitial), 2)
+  assert.equal(core.disc, 1)
+  // An instance not told a disc starts on the first.
+  const other = await boot()
+  assert.equal(answersOf(other).value(A.discInitial), 0)
+  assert.equal(other.disc, 0)
 })
