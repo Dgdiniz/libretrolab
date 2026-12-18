@@ -22,6 +22,12 @@ What the host tells a core, beyond the basics:
   loaded back within the same run, as rollback does;
 - the calendar clock the game starts from, which the page gives and may
   hold, so the two sides of a netplay session start with the same clock;
+- what a computer's or a modern console's game reads besides the buttons:
+  the keyboard (each key's state, and the key events for a core that takes
+  them through a callback, given as the frame starts), the mouse on port 0
+  (the motion and wheel steps added up for the frame, and its five
+  buttons) and the two analog sticks of each port, all latched at the start
+  of a frame as the buttons are;
 - for a core that draws with the graphics card, a WebGL 2 context (OpenGL
   ES 3.0) on a canvas the page gives: the core draws into a target of the
   host's, and each picture it presents is copied to the canvas at the

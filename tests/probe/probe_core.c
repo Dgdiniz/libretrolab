@@ -16,7 +16,9 @@
  * game whose fifth byte is 'R' asks the frontend to show the picture turned
  * by its sixth byte's quarter turns, counter-clockwise, as a vertical
  * arcade game does. It declares one option, which it reads as it starts, as
- * a core that seeds its machine from an option does.
+ * a core that seeds its machine from an option does. It reads the keyboard,
+ * the mouse and the analog sticks each frame, and takes key events through a
+ * keyboard callback, without letting them move its machine.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -64,6 +66,22 @@ enum answer {
    ANSWER_DISC_TRAY_MOVES,     /* times the tray was opened or closed */
    ANSWER_ROTATION,            /* the quarter turns asked for and taken, plus one; 0 for none */
    ANSWER_OPTION_AT_START,     /* rl_probe_start as read in retro_init: 1 off, 2 on, 0 unread */
+   ANSWER_INPUT_DEVICES,       /* the devices the frontend said it has, as bits; 0 if it declined */
+   ANSWER_KEYBOARD_CALLBACK,   /* the frontend took the keyboard callback */
+   ANSWER_KEY_A,               /* RETROK_a held, at the last frame */
+   ANSWER_KEY_EVENTS,          /* key events the callback was given */
+   ANSWER_LAST_KEY,            /* the last event's keycode, plus 0x10000 when pressed */
+   ANSWER_LAST_CHARACTER,      /* the last event's character */
+   ANSWER_LAST_MODIFIERS,      /* the last event's modifiers */
+   ANSWER_KEY_EVENT_FRAME,     /* frames run when the last event came */
+   ANSWER_MOUSE_X,             /* port 0's mouse motion at the last frame, signed */
+   ANSWER_MOUSE_Y,
+   ANSWER_MOUSE_BUTTONS,       /* 1 left, 2 right, 4 middle, 8 fourth, 16 fifth */
+   ANSWER_MOUSE_WHEEL,         /* 1 up, 2 down, 4 right, 8 left */
+   ANSWER_MOUSE_PORT_1_X,      /* port 1's mouse motion, which no mouse is on */
+   ANSWER_ANALOG_LEFT_X,       /* port 0's left stick, x, signed */
+   ANSWER_ANALOG_RIGHT_Y,      /* port 1's right stick, y, signed */
+   ANSWER_ANALOG_BUTTON_A,     /* port 0's A through the analog buttons */
    ANSWER_COUNT
 };
 
@@ -249,8 +267,19 @@ void retro_reset(void)
    start_machine();
 }
 
+static void RETRO_CALLCONV on_key(bool down, unsigned keycode, uint32_t character, uint16_t modifiers)
+{
+   answers.value[ANSWER_KEY_EVENTS]++;
+   answers.value[ANSWER_LAST_KEY] = keycode | (down ? 0x10000u : 0);
+   answers.value[ANSWER_LAST_CHARACTER] = character;
+   answers.value[ANSWER_LAST_MODIFIERS] = modifiers;
+   answers.value[ANSWER_KEY_EVENT_FRAME] = machine.frame;
+}
+
 bool retro_load_game(const struct retro_game_info *game)
 {
+   struct retro_keyboard_callback keyboard = { on_key };
+   uint64_t devices = 0;
    enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
    struct retro_calendar_time start;
    struct retro_calendar_zone zone;
@@ -259,6 +288,9 @@ bool retro_load_game(const struct retro_game_info *game)
    if (!environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format))
       return false;
    answers.value[ANSWER_BITMASKS] = environment(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL) ? 1 : 0;
+   answers.value[ANSWER_INPUT_DEVICES] =
+      environment(RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES, &devices) ? (uint32_t)devices : 0;
+   answers.value[ANSWER_KEYBOARD_CALLBACK] = environment(RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK, &keyboard) ? 1 : 0;
 
    /* The first bytes of the game seed the machine, so two games differ. */
    seed = 0;
@@ -329,6 +361,41 @@ static uint32_t buttons_of(unsigned port)
    return held;
 }
 
+/* The keyboard, the mouse and the sticks, kept as answers only. */
+static void read_other_devices(void)
+{
+   static const unsigned mouse_buttons[] = {
+      RETRO_DEVICE_ID_MOUSE_LEFT, RETRO_DEVICE_ID_MOUSE_RIGHT, RETRO_DEVICE_ID_MOUSE_MIDDLE,
+      RETRO_DEVICE_ID_MOUSE_BUTTON_4, RETRO_DEVICE_ID_MOUSE_BUTTON_5,
+   };
+   static const unsigned wheel[] = {
+      RETRO_DEVICE_ID_MOUSE_WHEELUP, RETRO_DEVICE_ID_MOUSE_WHEELDOWN,
+      RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELUP, RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELDOWN,
+   };
+   uint32_t bits = 0;
+   unsigned i;
+   answers.value[ANSWER_KEY_A] = input_state(0, RETRO_DEVICE_KEYBOARD, 0, RETROK_a) ? 1 : 0;
+   answers.value[ANSWER_MOUSE_X] = (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+   answers.value[ANSWER_MOUSE_Y] = (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+   for (i = 0; i < sizeof(mouse_buttons) / sizeof(mouse_buttons[0]); i++)
+      if (input_state(0, RETRO_DEVICE_MOUSE, 0, mouse_buttons[i]))
+         bits |= 1u << i;
+   answers.value[ANSWER_MOUSE_BUTTONS] = bits;
+   bits = 0;
+   for (i = 0; i < sizeof(wheel) / sizeof(wheel[0]); i++)
+      if (input_state(0, RETRO_DEVICE_MOUSE, 0, wheel[i]))
+         bits |= 1u << i;
+   answers.value[ANSWER_MOUSE_WHEEL] = bits;
+   answers.value[ANSWER_MOUSE_PORT_1_X] =
+      (uint32_t)(int32_t)input_state(1, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+   answers.value[ANSWER_ANALOG_LEFT_X] = (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_ANALOG,
+      RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+   answers.value[ANSWER_ANALOG_RIGHT_Y] = (uint32_t)(int32_t)input_state(1, RETRO_DEVICE_ANALOG,
+      RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
+   answers.value[ANSWER_ANALOG_BUTTON_A] = (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_ANALOG,
+      RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_A);
+}
+
 void retro_run(void)
 {
    int av = 3;
@@ -352,6 +419,7 @@ void retro_run(void)
 
    input_poll();
    held = buttons_of(0) | (buttons_of(1) << 16);
+   read_other_devices();
 
    /* The machine. */
    machine.frame++;

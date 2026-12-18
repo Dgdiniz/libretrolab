@@ -93,6 +93,32 @@ uint32_t rl_frame_count(void);
  * next one. */
 void rl_set_input(unsigned port, uint32_t buttons);
 
+/* The two analog sticks of one port for the frames that follow: `stick` 0 the
+ * left, 1 the right; `x` and `y` from -32768 to 32767, right and down
+ * positive, as a core reads RETRO_DEVICE_ANALOG. A button the port holds
+ * reads as pressed all the way through the analog buttons
+ * (RETRO_DEVICE_INDEX_ANALOG_BUTTON). Latched at the start of each frame. */
+void rl_set_analog(unsigned port, unsigned stick, int x, int y);
+
+/* A key of the keyboard pressed (`down` 1) or let go (`down` 0): `keycode` a
+ * RETROK_ code, `character` the character it types as UTF-32 (0 for none),
+ * `modifiers` the RETROKMOD_ bits held. The keys' state is latched at the
+ * start of the next frame, as a core reads RETRO_DEVICE_KEYBOARD; a core that
+ * gave a keyboard callback is called with the events then, before the frame
+ * runs, in the order they came. */
+void rl_set_key(unsigned keycode, int down, uint32_t character, unsigned modifiers);
+
+/* The mouse, on port 0. `rl_move_mouse` adds a motion in pixels, right and
+ * down positive; the motions added until a frame starts are that frame's,
+ * and the next frame starts from none. `rl_set_mouse_buttons` sets the
+ * buttons held, one bit each: 1 the left, 2 the right, 4 the middle, 8 the
+ * fourth, 16 the fifth; latched at the start of each frame.
+ * `rl_scroll_mouse` adds wheel steps, up and right positive, which a frame
+ * takes as `rl_move_mouse`'s motion is taken. */
+void rl_move_mouse(int dx, int dy);
+void rl_set_mouse_buttons(uint32_t buttons);
+void rl_scroll_mouse(int vertical, int horizontal);
+
 /* ---- picture ----------------------------------------------------------- */
 
 /* The last frame the core presented, as 8-bit RGBA in memory order, rows of

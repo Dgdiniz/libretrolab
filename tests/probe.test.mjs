@@ -19,7 +19,10 @@ const A = {
   clockOffered: 7, startOk: 8, startSecLow: 9, startSecHigh: 10, startNsec: 11, startUtcOffset: 12,
   nowOk: 13, nowSecLow: 14, nowSecHigh: 15, zoneOk: 16, zoneStandardOffset: 17,
   lifetimeAccepted: 18, pictures: 19, sampleBatches: 20, bitmasks: 21,
-  discInterface: 22, discInitial: 23, discTrayMoves: 24, rotation: 25, optionAtStart: 26, count: 27,
+  discInterface: 22, discInitial: 23, discTrayMoves: 24, rotation: 25, optionAtStart: 26,
+  inputDevices: 27, keyboardCallback: 28, keyA: 29, keyEvents: 30, lastKey: 31, lastCharacter: 32,
+  lastModifiers: 33, keyEventFrame: 34, mouseX: 35, mouseY: 36, mouseButtons: 37, mouseWheel: 38,
+  mousePort1X: 39, analogLeftX: 40, analogRightY: 41, analogButtonA: 42, count: 43,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -288,4 +291,92 @@ test('a picture the core draws on its side is handed turned upright, the turns i
     assert.deepEqual([turned.info.maxWidth, turned.info.maxHeight], sideways ? [plain.info.maxHeight, plain.info.maxWidth] : [plain.info.maxWidth, plain.info.maxHeight])
   }
   assert.equal(answersOf(plain).value(A.rotation), 0)
+})
+
+// libretro's device numbers, key codes and modifier bits.
+const DEVICE = { joypad: 1, mouse: 2, keyboard: 3, analog: 5 }
+const RETROK_A = 97
+const RETROK_LSHIFT = 304
+const RETROKMOD_SHIFT = 1
+const JOYPAD_A = 8
+
+test('the host says it has a keyboard, a mouse and analog sticks, and takes a keyboard callback', async () => {
+  const core = await boot()
+  const a = answersOf(core)
+  for (const device of Object.values(DEVICE)) assert.equal((a.value(A.inputDevices) >> device) & 1, 1)
+  assert.equal(a.value(A.keyboardCallback), 1)
+})
+
+test('a key is held from the frame after it is pressed, and the callback has its event before that frame runs', async () => {
+  const core = await boot()
+  core.runFrame()
+  core.setKey(RETROK_LSHIFT, true, 0, RETROKMOD_SHIFT)
+  core.setKey(RETROK_A, true, 'A', RETROKMOD_SHIFT)
+  let a = answersOf(core)
+  assert.equal(a.value(A.keyA), 0, 'not before the next frame')
+  assert.equal(a.value(A.keyEvents), 0)
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.value(A.keyA), 1)
+  assert.equal(a.value(A.keyEvents), 2, 'both events, in order')
+  assert.equal(a.value(A.lastKey), 0x10000 | RETROK_A)
+  assert.equal(a.value(A.lastCharacter), 'A'.codePointAt(0))
+  assert.equal(a.value(A.lastModifiers), RETROKMOD_SHIFT)
+  assert.equal(a.value(A.keyEventFrame), 1, 'given as the second frame starts, before it runs')
+  core.runFrame()
+  assert.equal(answersOf(core).value(A.keyEvents), 2, 'each event once')
+  assert.equal(answersOf(core).value(A.keyA), 1, 'held while not let go')
+  core.setKey(RETROK_A, false)
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.value(A.keyA), 0)
+  assert.equal(a.value(A.lastKey), RETROK_A)
+  core.setKey(0, true)
+  core.setKey(100000, true)
+  core.runFrame()
+  assert.equal(answersOf(core).value(A.keyEvents), 3, 'a code no key has is no event')
+})
+
+test('the mouse moves by what was added up for the frame, and a frame with no motion reads none', async () => {
+  const core = await boot()
+  core.moveMouse(5, -3)
+  core.moveMouse(4, -1)
+  core.setMouseButtons(1 | 4)
+  core.scrollMouse(1, -2)
+  core.runFrame()
+  let a = answersOf(core)
+  assert.equal(a.signed(A.mouseX), 9)
+  assert.equal(a.signed(A.mouseY), -4)
+  assert.equal(a.value(A.mouseButtons), 1 | 4)
+  assert.equal(a.value(A.mouseWheel), 1 | 8, 'up, and left')
+  assert.equal(a.signed(A.mousePort1X), 0, 'the mouse is on port 0 alone')
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.signed(A.mouseX), 0)
+  assert.equal(a.signed(A.mouseY), 0)
+  assert.equal(a.value(A.mouseWheel), 0)
+  assert.equal(a.value(A.mouseButtons), 1 | 4, 'buttons stay held')
+  core.moveMouse(40000, -40000)
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.signed(A.mouseX), 32767, 'held to what a core reads')
+  assert.equal(a.signed(A.mouseY), -32768)
+})
+
+test('a stick reads from the frame after it is set, on its own port, and a held button reads all the way down', async () => {
+  const core = await boot()
+  core.setAnalog(0, 0, 12000, -500)
+  core.setAnalog(1, 1, 300, -32768)
+  core.setInput(0, 1 << JOYPAD_A)
+  core.runFrame()
+  let a = answersOf(core)
+  assert.equal(a.signed(A.analogLeftX), 12000)
+  assert.equal(a.signed(A.analogRightY), -32768)
+  assert.equal(a.signed(A.analogButtonA), 0x7fff)
+  core.setAnalog(0, 0, 70000, 0)
+  core.setInput(0, 0)
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.signed(A.analogLeftX), 32767)
+  assert.equal(a.signed(A.analogButtonA), 0)
 })

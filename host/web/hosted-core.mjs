@@ -202,6 +202,39 @@ export class HostedCore {
     this.module._rl_set_input(port, buttons >>> 0)
   }
 
+  /**
+   * A port's analog stick from the next frame on: `stick` 0 the left, 1 the
+   * right; `x` and `y` from -32768 to 32767, right and down positive.
+   */
+  setAnalog(port, stick, x, y) {
+    this.module._rl_set_analog(port, stick, x | 0, y | 0)
+  }
+
+  /**
+   * A key pressed or let go: a RETROK_ code, the character it types (a string
+   * or a code point; 0 for none) and the RETROKMOD_ bits held. The core sees
+   * it from the next frame on.
+   */
+  setKey(keycode, down, character = 0, modifiers = 0) {
+    const point = typeof character === 'string' ? (character.codePointAt(0) ?? 0) : character
+    this.module._rl_set_key(keycode, down ? 1 : 0, point >>> 0, modifiers)
+  }
+
+  /** The mouse's motion in pixels, added up until the next frame takes it. */
+  moveMouse(dx, dy) {
+    this.module._rl_move_mouse(dx | 0, dy | 0)
+  }
+
+  /** The mouse buttons held: 1 the left, 2 the right, 4 the middle, 8 and 16 the side ones. */
+  setMouseButtons(buttons) {
+    this.module._rl_set_mouse_buttons(buttons >>> 0)
+  }
+
+  /** Wheel steps, up and right positive, added up until the next frame takes them. */
+  scrollMouse(vertical, horizontal = 0) {
+    this.module._rl_scroll_mouse(vertical | 0, horizontal | 0)
+  }
+
   /** Runs one frame and queues its samples. */
   runFrame() {
     const m = this.module

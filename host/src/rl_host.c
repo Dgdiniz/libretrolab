@@ -38,6 +38,11 @@
 #define RL_MAX_OPTIONS 256
 #define RL_MAX_CONTENT_OVERRIDES 16
 #define RL_GPU_MISSING_CAPACITY 4096
+/* One bit for each RETROK_ code. */
+#define RL_KEY_WORDS ((RETROK_LAST + 31) / 32)
+/* Key events held for the next frame: a hand types far fewer in a frame; one
+ * past them is dropped, its key's state still latched. */
+#define RL_KEY_EVENT_CAPACITY 64
 
 struct rl_option {
    char *key;
@@ -116,6 +121,27 @@ static struct {
    /* input */
    uint32_t input_next[RL_MAX_PORTS];
    uint32_t input_latched[RL_MAX_PORTS];
+   /* each port's two sticks, x then y */
+   int16_t analog_next[RL_MAX_PORTS][2][2];
+   int16_t analog_latched[RL_MAX_PORTS][2][2];
+   /* the keyboard: one bit a RETROK_ code, and the events a core that gave a
+    * keyboard callback is called with as the next frame starts */
+   uint32_t keys_next[RL_KEY_WORDS];
+   uint32_t keys_latched[RL_KEY_WORDS];
+   retro_keyboard_event_t keyboard_event;
+   struct rl_key_event {
+      bool down;
+      unsigned keycode;
+      uint32_t character;
+      uint16_t modifiers;
+   } key_events[RL_KEY_EVENT_CAPACITY];
+   unsigned key_event_count;
+   /* the mouse, on port 0: the motion and wheel steps added up for the next
+    * frame, and the frame's own */
+   struct rl_mouse {
+      int32_t dx, dy, vertical, horizontal;
+      uint32_t buttons;
+   } mouse_next, mouse_latched;
 
    /* the frame in progress */
    bool presenting;
@@ -831,6 +857,15 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
 
       case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
          return ANSWERED(command);
+      case RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES:
+         *(uint64_t *)data = (1u << RETRO_DEVICE_JOYPAD) | (1u << RETRO_DEVICE_MOUSE)
+            | (1u << RETRO_DEVICE_KEYBOARD) | (1u << RETRO_DEVICE_ANALOG);
+         return ANSWERED(command);
+      /* A core that takes key presses as events: called as each frame starts,
+       * with the events that came since the frame before. */
+      case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
+         host.keyboard_event = ((const struct retro_keyboard_callback *)data)->callback;
+         return ANSWERED(command);
       case RETRO_ENVIRONMENT_GET_INPUT_MAX_USERS:
          *(unsigned *)data = RL_MAX_PORTS;
          return ANSWERED(command);
@@ -980,7 +1015,6 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_GET_USERNAME:
       case RETRO_ENVIRONMENT_GET_OVERSCAN:
       case RETRO_ENVIRONMENT_GET_LIBRETRO_PATH:
-      case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
       case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
@@ -1109,14 +1143,55 @@ static void RETRO_CALLCONV on_input_poll(void)
 {
 }
 
+static int16_t clamp_axis(int32_t value)
+{
+   return (int16_t)(value < -32768 ? -32768 : value > 32767 ? 32767 : value);
+}
+
+/* The mouse as a core reads it, from the frame's latched motion, wheel and
+ * buttons. A wheel step reads as one press for the frame that takes it. */
+static int16_t mouse_state(unsigned id)
+{
+   const struct rl_mouse *m = &host.mouse_latched;
+   switch (id) {
+      case RETRO_DEVICE_ID_MOUSE_X: return clamp_axis(m->dx);
+      case RETRO_DEVICE_ID_MOUSE_Y: return clamp_axis(m->dy);
+      case RETRO_DEVICE_ID_MOUSE_LEFT: return (int16_t)(m->buttons & 1u);
+      case RETRO_DEVICE_ID_MOUSE_RIGHT: return (int16_t)((m->buttons >> 1) & 1u);
+      case RETRO_DEVICE_ID_MOUSE_MIDDLE: return (int16_t)((m->buttons >> 2) & 1u);
+      case RETRO_DEVICE_ID_MOUSE_BUTTON_4: return (int16_t)((m->buttons >> 3) & 1u);
+      case RETRO_DEVICE_ID_MOUSE_BUTTON_5: return (int16_t)((m->buttons >> 4) & 1u);
+      case RETRO_DEVICE_ID_MOUSE_WHEELUP: return m->vertical > 0;
+      case RETRO_DEVICE_ID_MOUSE_WHEELDOWN: return m->vertical < 0;
+      case RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELUP: return m->horizontal > 0;
+      case RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELDOWN: return m->horizontal < 0;
+      default: return 0;
+   }
+}
+
 static int16_t RETRO_CALLCONV on_input_state(unsigned port, unsigned device, unsigned index, unsigned id)
 {
-   (void)index;
-   if (port >= RL_MAX_PORTS || (device & RETRO_DEVICE_MASK) != RETRO_DEVICE_JOYPAD)
+   if (port >= RL_MAX_PORTS)
       return 0;
-   if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
-      return (int16_t)(host.input_latched[port] & 0xffffu);
-   return id < 16 ? (int16_t)((host.input_latched[port] >> id) & 1u) : 0;
+   switch (device & RETRO_DEVICE_MASK) {
+      case RETRO_DEVICE_JOYPAD:
+         if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
+            return (int16_t)(host.input_latched[port] & 0xffffu);
+         return id < 16 ? (int16_t)((host.input_latched[port] >> id) & 1u) : 0;
+      case RETRO_DEVICE_ANALOG:
+         if (index <= RETRO_DEVICE_INDEX_ANALOG_RIGHT)
+            return id <= RETRO_DEVICE_ID_ANALOG_Y ? host.analog_latched[port][index][id] : 0;
+         /* No button gives a pressure: a button held reads all the way down. */
+         if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON && id < 16)
+            return (host.input_latched[port] >> id) & 1u ? 0x7fff : 0;
+         return 0;
+      case RETRO_DEVICE_KEYBOARD:
+         return id < RETROK_LAST ? (int16_t)((host.keys_latched[id / 32] >> (id % 32)) & 1u) : 0;
+      case RETRO_DEVICE_MOUSE:
+         return port == 0 ? mouse_state(id) : 0;
+      default:
+         return 0;
+   }
 }
 
 /* ---- lifetime ----------------------------------------------------------- */
@@ -1163,6 +1238,10 @@ static void forget_game(void)
    replace_string(&host.disc.initial_path, NULL);
    /* The next game asks for its own turn, or none. */
    host.rotation = 0;
+   /* Key events, motion and wheel steps were meant for the game that went. */
+   host.key_event_count = 0;
+   host.mouse_next.dx = host.mouse_next.dy = 0;
+   host.mouse_next.vertical = host.mouse_next.horizontal = 0;
 }
 
 static bool needs_file(const char *extension)
@@ -1263,9 +1342,10 @@ RL_API void rl_deinit(void)
       return;
    retro_deinit();
    host.initialized = false;
-   /* The core's disc functions go with it. */
+   /* The core's disc functions go with it, and its keyboard callback. */
    replace_string(&host.disc.initial_path, NULL);
    memset(&host.disc, 0, sizeof(host.disc));
+   host.keyboard_event = NULL;
 }
 
 RL_API void rl_reset(void)
@@ -1298,6 +1378,20 @@ __attribute__((weak)) void retro_sleep(unsigned msec)
 
 /* ---- running ------------------------------------------------------------ */
 
+/* Hands a core that gave a keyboard callback the key events that came since
+ * the frame before, in order, and forgets them. */
+static void deliver_key_events(void)
+{
+   unsigned i, count = host.key_event_count;
+   host.key_event_count = 0;
+   if (!host.keyboard_event)
+      return;
+   for (i = 0; i < count; i++) {
+      const struct rl_key_event *e = &host.key_events[i];
+      host.keyboard_event(e->down, e->keycode, e->character, e->modifiers);
+   }
+}
+
 static void run_one(bool presenting, enum retro_execution_phase phase)
 {
    if (!host.game_loaded)
@@ -1307,6 +1401,12 @@ static void run_one(bool presenting, enum retro_execution_phase phase)
       gpu_rebuild();
 #endif
    memcpy(host.input_latched, host.input_next, sizeof(host.input_latched));
+   memcpy(host.analog_latched, host.analog_next, sizeof(host.analog_latched));
+   memcpy(host.keys_latched, host.keys_next, sizeof(host.keys_latched));
+   host.mouse_latched = host.mouse_next;
+   host.mouse_next.dx = host.mouse_next.dy = 0;
+   host.mouse_next.vertical = host.mouse_next.horizontal = 0;
+   deliver_key_events();
    host.presenting = presenting;
    host.phase = phase;
    host.audio_frames = 0;
@@ -1367,6 +1467,48 @@ RL_API void rl_set_input(unsigned port, uint32_t buttons)
 {
    if (port < RL_MAX_PORTS)
       host.input_next[port] = buttons;
+}
+
+RL_API void rl_set_analog(unsigned port, unsigned stick, int x, int y)
+{
+   if (port >= RL_MAX_PORTS || stick > 1)
+      return;
+   host.analog_next[port][stick][RETRO_DEVICE_ID_ANALOG_X] = clamp_axis(x);
+   host.analog_next[port][stick][RETRO_DEVICE_ID_ANALOG_Y] = clamp_axis(y);
+}
+
+RL_API void rl_set_key(unsigned keycode, int down, uint32_t character, unsigned modifiers)
+{
+   if (keycode == 0 || keycode >= RETROK_LAST)
+      return;
+   if (down)
+      host.keys_next[keycode / 32] |= 1u << (keycode % 32);
+   else
+      host.keys_next[keycode / 32] &= ~(1u << (keycode % 32));
+   if (host.key_event_count < RL_KEY_EVENT_CAPACITY) {
+      struct rl_key_event *e = &host.key_events[host.key_event_count++];
+      e->down = down != 0;
+      e->keycode = keycode;
+      e->character = character;
+      e->modifiers = (uint16_t)modifiers;
+   }
+}
+
+RL_API void rl_move_mouse(int dx, int dy)
+{
+   host.mouse_next.dx += dx;
+   host.mouse_next.dy += dy;
+}
+
+RL_API void rl_set_mouse_buttons(uint32_t buttons)
+{
+   host.mouse_next.buttons = buttons & 0x1fu;
+}
+
+RL_API void rl_scroll_mouse(int vertical, int horizontal)
+{
+   host.mouse_next.vertical += vertical;
+   host.mouse_next.horizontal += horizontal;
 }
 
 /* ---- picture and sound -------------------------------------------------- */
