@@ -53,8 +53,10 @@ export class HostedCore {
    *   `name` is the game's file name (the core reads its extension); `files`
    *   are placed in the system directory before the core starts (a BIOS);
    *   `siblings` are placed beside the game (the tracks a cue sheet names);
-   *   `options` are pairs of a core option's key and value, set after the
-   *   core has declared its options and before the game loads. A key the
+   *   `options` are pairs of a core option's key and value, set before the
+   *   core starts, as RetroArch sets them: the host keeps a value until the
+   *   core declares its option, and a core that reads an option as it starts
+   *   (Opera reads its random seed then) reads the value given. A key the
    *   core never declares is kept and changes nothing.
    *
    *   `clock` is the calendar clock a core that emulates one starts from:
@@ -119,7 +121,6 @@ export class HostedCore {
         module._rl_free(zoneName)
       }
     }
-    if (!module._rl_init()) throw new Error('the core refused to start')
     for (const [key, value] of options) {
       const k = module.stringToNewUTF8(key)
       const v = module.stringToNewUTF8(value)
@@ -128,6 +129,7 @@ export class HostedCore {
       module._rl_free(v)
       if (!taken) throw new Error(`the host has no room left for the option ${key}`)
     }
+    if (!module._rl_init()) throw new Error('the core refused to start')
 
     let swapAfterLoad = null
     if (startDisc && startDisc.index > 0) {

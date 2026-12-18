@@ -72,10 +72,12 @@ async function boot() {
   // then starts the same each time, and the instances can be compared.
   core._rl_set_start_time(Date.UTC(2026, 0, 1, 12, 0, 0) / 1000, 0, 0)
   core._rl_set_clock_held(1)
-  if (!core._rl_init()) throw new Error('rl_init failed')
+  // Options before the core starts, as RetroArch sets them: a core may read
+  // one as it starts.
   for (const [key, value] of coreOptions) {
     if (!core._rl_set_option(core.stringToNewUTF8(key), core.stringToNewUTF8(value))) throw new Error(`option ${key} refused`)
   }
+  if (!core._rl_init()) throw new Error('rl_init failed')
   // The core says, per kind of file, whether it wants the bytes or the file.
   const path = `/rl/game/${basename(gamePath)}`
   const pathPointer = core.stringToNewUTF8(path)

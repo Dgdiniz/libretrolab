@@ -19,7 +19,7 @@ const A = {
   clockOffered: 7, startOk: 8, startSecLow: 9, startSecHigh: 10, startNsec: 11, startUtcOffset: 12,
   nowOk: 13, nowSecLow: 14, nowSecHigh: 15, zoneOk: 16, zoneStandardOffset: 17,
   lifetimeAccepted: 18, pictures: 19, sampleBatches: 20, bitmasks: 21,
-  discInterface: 22, discInitial: 23, discTrayMoves: 24, rotation: 25, count: 26,
+  discInterface: 22, discInitial: 23, discTrayMoves: 24, rotation: 25, optionAtStart: 26, count: 27,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -251,6 +251,15 @@ test('the disc to start on is told to the core before its game loads', async () 
   const other = await boot()
   assert.equal(answersOf(other).value(A.discInitial), 0)
   assert.equal(other.disc, 0)
+})
+
+test('an option given before the core starts reaches a core that reads it as it starts', async () => {
+  // RetroArch sets a core's options before retro_init, and a core may read one
+  // there: Opera seeds its random numbers then.
+  const given = await boot({ options: [['rl_probe_start', 'on']] })
+  assert.equal(answersOf(given).value(A.optionAtStart), 2)
+  const plain = await boot()
+  assert.equal(answersOf(plain).value(A.optionAtStart), 1)
 })
 
 test('a picture the core draws on its side is handed turned upright, the turns it asks for', async () => {

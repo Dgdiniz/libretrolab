@@ -15,7 +15,8 @@
  * machine, so two instances in the same state show and play the same. A
  * game whose fifth byte is 'R' asks the frontend to show the picture turned
  * by its sixth byte's quarter turns, counter-clockwise, as a vertical
- * arcade game does.
+ * arcade game does. It declares one option, which it reads as it starts, as
+ * a core that seeds its machine from an option does.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -59,6 +60,7 @@ enum answer {
    ANSWER_DISC_INITIAL,        /* the disc to start on, plus one, as told before the load */
    ANSWER_DISC_TRAY_MOVES,     /* times the tray was opened or closed */
    ANSWER_ROTATION,            /* the quarter turns asked for and taken, plus one; 0 for none */
+   ANSWER_OPTION_AT_START,     /* rl_probe_start as read in retro_init: 1 off, 2 on, 0 unread */
    ANSWER_COUNT
 };
 
@@ -146,7 +148,12 @@ static void start_machine(void)
 
 void retro_set_environment(retro_environment_t callback)
 {
+   static const struct retro_variable variables[] = {
+      { "rl_probe_start", "Read as the core starts; off|on" },
+      { NULL, NULL },
+   };
    environment = callback;
+   environment(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)variables);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t callback) { video = callback; }
@@ -164,6 +171,13 @@ void retro_init(void)
    lifetime.release = on_release;
    answers.value[ANSWER_LIFETIME_ACCEPTED] =
       environment(RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME, &lifetime) ? 1 : 0;
+
+   /* An option read here is one the frontend gave before the core started. */
+   {
+      struct retro_variable variable = { "rl_probe_start", NULL };
+      if (environment(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) && variable.value)
+         answers.value[ANSWER_OPTION_AT_START] = strcmp(variable.value, "on") == 0 ? 2 : 1;
+   }
 
    /* The discs, through the extended interface where the frontend has it. */
    {
