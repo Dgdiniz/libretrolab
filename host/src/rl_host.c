@@ -81,6 +81,13 @@ static struct {
    unsigned frame_width;
    unsigned frame_height;
    bool frame_fresh;
+   /* The quarter turns, counter-clockwise, a core asked its picture to be
+    * shown with (RETRO_ENVIRONMENT_SET_ROTATION): a vertical arcade game is
+    * drawn on its side. The host hands the picture turned upright. */
+   unsigned rotation;
+   /* Where a picture to be turned is converted first. */
+   uint32_t *unturned;
+   size_t unturned_capacity; /* in pixels */
 
    /* drawing with the graphics card */
    struct {
@@ -369,6 +376,53 @@ static bool frame_room(unsigned width, unsigned height)
    host.frame = grown;
    host.frame_capacity = (size_t)width * height;
    return true;
+}
+
+/* Room for a picture converted before it is turned. */
+static bool unturned_room(unsigned width, unsigned height)
+{
+   uint32_t *grown;
+   if ((size_t)width * height <= host.unturned_capacity)
+      return true;
+   grown = (uint32_t *)realloc(host.unturned, (size_t)width * height * sizeof(uint32_t));
+   if (!grown)
+      return false;
+   host.unturned = grown;
+   host.unturned_capacity = (size_t)width * height;
+   return true;
+}
+
+/* Whether the picture is shown on its side: a quarter or three quarter turns. */
+static bool turned_sideways(void)
+{
+   return (host.rotation & 1) != 0;
+}
+
+/* Turns a converted picture of width by height pixels by the quarter turns
+ * the core asked for, counter-clockwise, into the picture the host hands. */
+static void turn_picture(const uint32_t *in, unsigned width, unsigned height)
+{
+   unsigned x, y;
+   uint32_t *out = host.frame;
+   switch (host.rotation) {
+      case 1: /* a quarter turn: the right edge comes to the top */
+         for (y = 0; y < height; y++)
+            for (x = 0; x < width; x++)
+               out[(size_t)(width - 1 - x) * height + y] = in[(size_t)y * width + x];
+         break;
+      case 2: /* a half turn */
+         for (y = 0; y < height; y++)
+            for (x = 0; x < width; x++)
+               out[(size_t)(height - 1 - y) * width + (width - 1 - x)] = in[(size_t)y * width + x];
+         break;
+      default: /* three quarter turns: the left edge comes to the top */
+         for (y = 0; y < height; y++)
+            for (x = 0; x < width; x++)
+               out[(size_t)x * height + (height - 1 - y)] = in[(size_t)y * width + x];
+         break;
+   }
+   host.frame_width = turned_sideways() ? height : width;
+   host.frame_height = turned_sideways() ? width : height;
 }
 
 /* ---- drawing with the graphics card ------------------------------------- */
@@ -810,6 +864,12 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          return ANSWERED(command);
       }
 
+      /* A picture the core draws on its side is handed over turned upright,
+       * the quarter turns counter-clockwise the core names. A picture the
+       * core draws on the graphics card is handed as it is drawn. */
+      case RETRO_ENVIRONMENT_SET_ROTATION:
+         host.rotation = *(const unsigned *)data & 3;
+         return ANSWERED(command);
       case RETRO_ENVIRONMENT_SET_GEOMETRY:
          host.av.geometry = *(const struct retro_game_geometry *)data;
 #ifdef RL_GPU
@@ -920,7 +980,6 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_GET_USERNAME:
       case RETRO_ENVIRONMENT_GET_OVERSCAN:
       case RETRO_ENVIRONMENT_GET_LIBRETRO_PATH:
-      case RETRO_ENVIRONMENT_SET_ROTATION:
       case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
       case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK:
@@ -954,7 +1013,7 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
 static void RETRO_CALLCONV on_video(const void *data, unsigned width, unsigned height, size_t pitch)
 {
    unsigned x, y;
-   uint32_t *out;
+   uint32_t *out, *converted;
 
    /* A NULL frame repeats the previous picture. */
    if (!host.presenting || !data)
@@ -969,7 +1028,10 @@ static void RETRO_CALLCONV on_video(const void *data, unsigned width, unsigned h
    }
    if (!frame_room(width, height))
       return;
-   out = host.frame;
+   if (host.rotation && !unturned_room(width, height))
+      return;
+   converted = host.rotation ? host.unturned : host.frame;
+   out = converted;
 
    /* Each output pixel is R, G, B, A in memory order. */
    switch (host.pixel_format) {
@@ -1009,8 +1071,12 @@ static void RETRO_CALLCONV on_video(const void *data, unsigned width, unsigned h
          }
          break;
    }
-   host.frame_width = width;
-   host.frame_height = height;
+   if (host.rotation) {
+      turn_picture(converted, width, height);
+   } else {
+      host.frame_width = width;
+      host.frame_height = height;
+   }
    host.frame_fresh = true;
 }
 
@@ -1095,6 +1161,8 @@ static void forget_game(void)
    replace_string(&host.game_extension, NULL);
    memset(&host.game_ext, 0, sizeof(host.game_ext));
    replace_string(&host.disc.initial_path, NULL);
+   /* The next game asks for its own turn, or none. */
+   host.rotation = 0;
 }
 
 static bool needs_file(const char *extension)
@@ -1422,16 +1490,22 @@ RL_API unsigned rl_base_height(void)
    return host.av.geometry.base_height;
 }
 
+/* The largest picture as it is shown: turned on its side, its width is the
+ * core's height. */
 RL_API unsigned rl_max_width(void)
 {
-   return host.av.geometry.max_width;
+   return turned_sideways() ? host.av.geometry.max_height : host.av.geometry.max_width;
 }
 
 RL_API unsigned rl_max_height(void)
 {
-   return host.av.geometry.max_height;
+   return turned_sideways() ? host.av.geometry.max_width : host.av.geometry.max_height;
 }
 
+/* The shape of the picture as it is shown. A core that asks for a turn
+ * names the shape of the turned picture, as RetroArch reads it (FinalBurn
+ * Neo, and MAME 2003-Plus with its picture transposed), so it is handed as
+ * the core gives it. Zero or less: take it from the picture's size. */
 RL_API float rl_aspect_ratio(void)
 {
    return host.av.geometry.aspect_ratio;

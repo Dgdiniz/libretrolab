@@ -19,7 +19,7 @@ const A = {
   clockOffered: 7, startOk: 8, startSecLow: 9, startSecHigh: 10, startNsec: 11, startUtcOffset: 12,
   nowOk: 13, nowSecLow: 14, nowSecHigh: 15, zoneOk: 16, zoneStandardOffset: 17,
   lifetimeAccepted: 18, pictures: 19, sampleBatches: 20, bitmasks: 21,
-  discInterface: 22, discInitial: 23, discTrayMoves: 24, count: 25,
+  discInterface: 22, discInitial: 23, discTrayMoves: 24, rotation: 25, count: 26,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -251,4 +251,32 @@ test('the disc to start on is told to the core before its game loads', async () 
   const other = await boot()
   assert.equal(answersOf(other).value(A.discInitial), 0)
   assert.equal(other.disc, 0)
+})
+
+test('a picture the core draws on its side is handed turned upright, the turns it asks for', async () => {
+  // The same machine (the first four bytes seed it), shown plain and turned.
+  const plain = await HostedCore.create(createModule, { game: new Uint8Array([1, 2, 3, 4, 0, 0]), name: 'a.probe' })
+  plain.runFrame()
+  const { width: w, height: h } = plain.picture
+  const shown = plain.pictureBytes().slice()
+  const at = (x, y) => shown.subarray((y * w + x) * 4, (y * w + x) * 4 + 4).join(',')
+  for (const turns of [1, 2, 3]) {
+    const turned = await HostedCore.create(createModule, { game: new Uint8Array([1, 2, 3, 4, 0x52, turns]), name: 'a.probe' })
+    turned.runFrame()
+    assert.equal(answersOf(turned).value(A.rotation), turns + 1)
+    const sideways = turns % 2 === 1
+    const { width, height } = turned.picture
+    assert.deepEqual([width, height], sideways ? [h, w] : [w, h])
+    const bytes = turned.pictureBytes()
+    const got = (x, y) => bytes.subarray((y * width + x) * 4, (y * width + x) * 4 + 4).join(',')
+    // Where each plain pixel lands: a quarter turn brings the right edge to the top.
+    for (const [x, y] of [[0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1], [5, 7], [40, 30]]) {
+      const [tx, ty] = turns === 1 ? [y, w - 1 - x] : turns === 2 ? [w - 1 - x, h - 1 - y] : [h - 1 - y, x]
+      assert.equal(got(tx, ty), at(x, y), `turns ${turns}, pixel ${x},${y}`)
+    }
+    // The core names the shape of the picture as shown, so it is handed as it is.
+    assert.equal(turned.info.aspectRatio, plain.info.aspectRatio)
+    assert.deepEqual([turned.info.maxWidth, turned.info.maxHeight], sideways ? [plain.info.maxHeight, plain.info.maxWidth] : [plain.info.maxWidth, plain.info.maxHeight])
+  }
+  assert.equal(answersOf(plain).value(A.rotation), 0)
 })

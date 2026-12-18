@@ -12,7 +12,10 @@
  * move, and a clock that starts at the time the frontend gives and advances
  * by emulated time. It holds three discs, which the frontend may swap and
  * name the first of. The picture and the samples are functions of the
- * machine, so two instances in the same state show and play the same.
+ * machine, so two instances in the same state show and play the same. A
+ * game whose fifth byte is 'R' asks the frontend to show the picture turned
+ * by its sixth byte's quarter turns, counter-clockwise, as a vertical
+ * arcade game does.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -55,6 +58,7 @@ enum answer {
    ANSWER_DISC_INTERFACE,      /* the disc interface version offered, plus one; 0 for none */
    ANSWER_DISC_INITIAL,        /* the disc to start on, plus one, as told before the load */
    ANSWER_DISC_TRAY_MOVES,     /* times the tray was opened or closed */
+   ANSWER_ROTATION,            /* the quarter turns asked for and taken, plus one; 0 for none */
    ANSWER_COUNT
 };
 
@@ -239,6 +243,13 @@ bool retro_load_game(const struct retro_game_info *game)
    seed = 0;
    if (game && game->data && game->size >= 4)
       memcpy(&seed, game->data, 4);
+
+   answers.value[ANSWER_ROTATION] = 0;
+   if (game && game->data && game->size >= 6 && ((const uint8_t *)game->data)[4] == 'R') {
+      unsigned rotation = ((const uint8_t *)game->data)[5] & 3;
+      if (environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation))
+         answers.value[ANSWER_ROTATION] = rotation + 1;
+   }
 
    memset(&calendar, 0, sizeof(calendar));
    calendar.interface_version = RETRO_CALENDAR_TIME_INTERFACE_VERSION;
