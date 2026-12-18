@@ -26,6 +26,9 @@
 
 #include "libretro.h"
 
+/* What libretro-common's retro_timers.h declares on Emscripten. */
+void retro_sleep(unsigned msec);
+
 #define WIDTH 64
 #define HEIGHT 48
 #define FRAMES_PER_SECOND 60
@@ -171,6 +174,10 @@ void retro_init(void)
    lifetime.release = on_release;
    answers.value[ANSWER_LIFETIME_ACCEPTED] =
       environment(RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME, &lifetime) ? 1 : 0;
+
+   /* A core built on libretro-common may sleep through the frontend's
+    * retro_sleep; the probe does, so its module links only with the host's. */
+   retro_sleep(0);
 
    /* An option read here is one the frontend gave before the core started. */
    {

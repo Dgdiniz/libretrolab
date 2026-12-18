@@ -1284,6 +1284,18 @@ RL_API void rl_free(void *pointer)
    free(pointer);
 }
 
+/* ---- sleeping ----------------------------------------------------------- */
+
+/* libretro-common leaves retro_sleep to the frontend on Emscripten
+ * (retro_timers.h: "defined in frontend"), and a core that waits through it
+ * does not link without one. Here a frame is one call of retro_run and
+ * nothing else runs while a core waits, so a sleep returns at once. Weak, so
+ * a core that brings its own keeps it. */
+__attribute__((weak)) void retro_sleep(unsigned msec)
+{
+   (void)msec;
+}
+
 /* ---- running ------------------------------------------------------------ */
 
 static void run_one(bool presenting, enum retro_execution_phase phase)
