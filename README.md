@@ -76,7 +76,9 @@ has an implementation and two consumers.
   which declares a memory map and offers the debugging families for a
   processor of its own.
 - `tests/debug-core.test.mjs` is what a core that offers the debugging
-  families has to pass, with any game.
+  families has to pass, with any game; `tests/roms/make_gba_debug_testrom.py`
+  writes two Game Boy Advance programs that use interrupts, wait for them
+  and use DMA, the cases a debugger finds hardest.
 - `tests/fingerprint.mjs` takes a core's fingerprint with a game: the
   machine state and the picture at fixed frames of a scripted match, from a
   fixed clock. `tests/fingerprint-core.mjs` holds the script and uses

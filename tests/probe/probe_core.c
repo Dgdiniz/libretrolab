@@ -21,7 +21,9 @@
  * keyboard callback, without letting them move its machine.
  *
  * For a debugger it declares a memory map (64 bytes of RAM at 0x2000 and
- * mirrored over 0x4000-0x7fff, 16 bytes of ROM at 0, and a hole), and offers
+ * mirrored over 0x4000-0x7fff, 16 bytes of ROM at 0, a hole at 0x1000 that a
+ * later descriptor also covers, and 32-byte windows into a table that
+ * `select` makes repeat every 64 bytes from 0x8020), and offers
  * the retrolab.debug families of libretrolab.h for a processor of its own: a
  * frame is 16 instructions, at 0x100, 0x102 ... 0x11e, each adding its number
  * plus one to an accumulator ("add acc, #1" ...); the last one does the
@@ -170,6 +172,7 @@ static bool RETRO_CALLCONV disc_label(unsigned index, char *label, size_t length
 
 static uint8_t probe_ram[64];
 static const uint8_t probe_rom[16] = { 'P', 'R', 'O', 'B', 'E', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+static uint8_t probe_table[64];
 static struct retro_memory_descriptor probe_map[] = {
    { RETRO_MEMDESC_SYSTEM_RAM, probe_ram, 0, PROBE_RAM, 0, 0, sizeof(probe_ram), "WRAM" },
    { RETRO_MEMDESC_CONST, (void *)probe_rom, 0, 0, 0, 0, sizeof(probe_rom), NULL },
@@ -177,12 +180,20 @@ static struct retro_memory_descriptor probe_map[] = {
    /* 0x4000-0x7fff: the bits 8 to 13 are not wired, and the rest folds
     * into the 64 bytes. */
    { RETRO_MEMDESC_SYSTEM_RAM, probe_ram, 0, 0x4000, 0xffffc000u, 0x3f00, sizeof(probe_ram), "MIR" },
+   /* 0x1000-0x1fff, behind the hole: its first 0x100 bytes are the
+    * hole's. */
+   { RETRO_MEMDESC_SYSTEM_RAM, probe_ram, 0, 0x1000, 0xfffff000u, 0, sizeof(probe_ram), "LATE" },
+   /* Bit 5 set, in 0x8000-0x8fff: 32 bytes at 0x8020, at 0x8060 ... The
+    * table's second half, from an offset, with more length than one window:
+    * the length folds the windows into each other. */
+   { 0, probe_table, 32, 0x8020, 0xfffff020u, 0, 64, "TAB" },
 };
 
 static struct {
    unsigned step;       /* the next instruction's number within the frame */
    bool mid_frame;
-   bool at_breakpoint;  /* the call before stopped at the next instruction */
+   bool at_breakpoint;  /* the call before stopped before an instruction */
+   uint32_t stopped_at; /* which one */
    uint32_t acc;
    uint8_t flags;       /* bit 0: acc is zero; bit 1: the last add carried */
    struct retrolab_breakpoint breakpoints[PROBE_MAX_BREAKPOINTS];
@@ -213,7 +224,7 @@ static bool step_one(void);
 /* -- retrolab.debug.cpu -- */
 
 static const struct retrolab_register_info probe_registers[] = {
-   { "pc", "general", 16, RETROLAB_REGISTER_PC | RETROLAB_REGISTER_READ_ONLY },
+   { "pc", "general", 16, RETROLAB_REGISTER_PC },
    { "acc", "general", 32, 0 },
    { "flags", "status", 8, RETROLAB_REGISTER_FLAGS },
    /* Holds no value, as a register that exists only in some modes. */
@@ -287,6 +298,12 @@ static bool RETRO_CALLCONV dbg_register_write(uint32_t n, uint32_t reg, uint64_t
    if (n != 0)
       return false;
    switch (reg) {
+      case 0:
+         /* The next instruction: any of the frame's. */
+         if (value < PROBE_CODE || value >= PROBE_CODE + 2u * PROBE_STEPS || (value & 1))
+            return false;
+         cpu.step = (unsigned)((value - PROBE_CODE) / 2);
+         return true;
       case 1: cpu.acc = (uint32_t)value; return true;
       case 2: cpu.flags = (uint8_t)(value & 3); return true;
       default: return false;
@@ -381,13 +398,14 @@ static bool RETRO_CALLCONV dbg_run(uint32_t mode, uint32_t n, uint64_t budget,
    }
    for (;;) {
       uint32_t index;
-      if (mode == RETROLAB_EXEC_RUN && !(first && cpu.at_breakpoint)
-            && breakpoint_at(next_address(), &index)) {
+      bool leaving = first && cpu.at_breakpoint && next_address() == cpu.stopped_at;
+      if (mode == RETROLAB_EXEC_RUN && !leaving && breakpoint_at(next_address(), &index)) {
          result->reason = RETROLAB_EXEC_BREAK;
          result->breakpoint = index;
          result->access = RETROLAB_BREAK_EXECUTE;
          result->accessed = next_address();
          cpu.at_breakpoint = true;
+         cpu.stopped_at = next_address();
          break;
       }
       if (budget && executed == budget) {
@@ -661,7 +679,10 @@ bool retro_load_game(const struct retro_game_info *game)
    /* What a debugger sees. */
    {
       struct retro_memory_map map = { probe_map, sizeof(probe_map) / sizeof(probe_map[0]) };
+      unsigned t;
       memset(probe_ram, 0, sizeof(probe_ram));
+      for (t = 0; t < sizeof(probe_table); t++)
+         probe_table[t] = (uint8_t)t;
       reset_processor();
       cpu.breakpoint_count = 0;
       cpu.lies = game && game->data && game->size >= 5 && ((const uint8_t *)game->data)[4] == 'L';

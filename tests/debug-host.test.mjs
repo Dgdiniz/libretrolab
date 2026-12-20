@@ -41,7 +41,26 @@ test('the regions are the descriptors with memory behind them, named by the map 
     { name: 'WRAM', start: 0x2000, length: 64, writable: true, addressed: true, kind: 'system', bigEndian: false },
     { name: 'ROM', start: 0, length: 16, writable: false, addressed: true, kind: null, bigEndian: false },
     { name: 'MIR', start: 0x4000, length: 64, writable: true, addressed: true, kind: 'system', bigEndian: false },
+    { name: 'LATE', start: 0x1000, length: 64, writable: true, addressed: true, kind: 'system', bigEndian: false },
+    { name: 'TAB', start: 0x8020, length: 32, writable: true, addressed: true, kind: null, bigEndian: false },
   ])
+})
+
+test('a region walks only the addresses its descriptor claims, and never past its memory', async () => {
+  const core = await boot()
+  // TAB claims 32 bytes at 0x8020, then 0x8060 ...: its length (64) is more
+  // than one window, and its memory starts 32 bytes into a 64-byte table.
+  const table = core.readRegion(4, 0, 64)
+  assert.deepEqual([...table], Array.from({ length: 32 }, (_, i) => 32 + i))
+  assert.deepEqual(core.readMemory(0x8060, 4), { bytes: new Uint8Array([32, 33, 34, 35]), mapped: 4 })
+  assert.equal(core.readMemory(0x8040, 4).mapped, 0)
+})
+
+test('a descriptor with no memory claims its addresses before the ones that follow it', async () => {
+  const core = await boot()
+  core.writeRegion(0, 0, new Uint8Array([0x77]))
+  assert.equal(core.readMemory(0x1000, 1).mapped, 0)
+  assert.deepEqual(core.readMemory(0x1100, 1), { bytes: new Uint8Array([0x77]), mapped: 1 })
 })
 
 test('a region is read and written by offset, never past its end, and a constant one is not written', async () => {
@@ -73,12 +92,14 @@ test('the processor describes itself and its registers, and a register may hold 
   const registers = core.registers(0)
   assert.deepEqual(registers.map((r) => r.name), ['pc', 'acc', 'flags', 'shadow'])
   assert.equal(registers[0].pc, true)
-  assert.equal(registers[0].readOnly, true)
+  assert.equal(registers[0].readOnly, false)
   assert.deepEqual(registers[2].fields, [{ name: 'Z', lowBit: 0, bits: 1 }, { name: 'C', lowBit: 1, bits: 1 }])
   assert.equal(core.readRegister(0, 3), null)
   assert.equal(core.writeRegister(0, 1, 0x1234_5678), true)
   assert.equal(core.readRegister(0, 1), 0x1234_5678n)
   assert.equal(core.writeRegister(0, 0, 0), false)
+  assert.equal(core.writeRegister(0, 0, CODE + 6), true)
+  assert.equal(core.nextInstruction(0), CODE + 6)
 })
 
 test('the bus reads without effect and stops at the end of the address space', async () => {
@@ -141,6 +162,36 @@ test('a breakpoint on the first instruction of a frame fires before anything run
   assert.equal(hit.reason, 'break')
   assert.equal(hit.executed, 0)
   assert.equal(core.midFrame, true)
+})
+
+test('calling again goes past only the instruction the call before stopped at', async () => {
+  const core = await boot()
+  core.setBreakpoints([
+    { cpu: 0, kinds: ['execute'], first: CODE + 4 },
+    { cpu: 0, kinds: ['execute'], first: CODE + 10 },
+  ])
+  assert.equal(core.debugRun('run').address, CODE + 4)
+  assert.equal(core.debugRun('run').address, CODE + 10)
+  // Moved back to the first breakpoint's instruction: it is not the one the
+  // call before stopped at, so it fires at once.
+  assert.equal(core.writeRegister(0, 0, CODE + 4), true)
+  const again = core.debugRun('run')
+  assert.equal(again.reason, 'break')
+  assert.equal(again.address, CODE + 4)
+  assert.equal(again.executed, 0)
+})
+
+test('a call the core cannot do starts no frame, and the input for it waits', async () => {
+  const core = await boot()
+  core.moveMouse(5, 0)
+  core.scrollMouse(1)
+  assert.equal(core.debugRun('step', { cpu: 3 }).reason, 'error')
+  assert.equal(core.midFrame, false)
+  core.runFrame()
+  const answers = new DataView(core.memory(SYSTEM_RAM).buffer, core.memory(SYSTEM_RAM).byteOffset)
+  // The probe's answers 35 (mouse x) and 38 (wheel) as read by the last frame.
+  assert.equal(answers.getInt32(35 * 4, true), 5)
+  assert.equal(answers.getUint32(38 * 4, true), 1)
 })
 
 test('a list the core cannot check is refused whole, and the one it had is kept', async () => {

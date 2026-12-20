@@ -57,11 +57,15 @@ Step 0 needs nothing of the core. The frontend lists the regions of the
 memory map the core declared (`RETRO_ENVIRONMENT_SET_MEMORY_MAPS`): each
 descriptor with memory behind it, in the core's order, named by its address
 space or, with none, by the kind its flags say (`VRAM`, `SRAM`, `RAM`, `ROM`,
-else `MEM`). A region is read and written by offset; a region the map marks
-constant is not written. Memory is also read by the console's address, each
-byte from the first descriptor that maps it, by the mapping the libretro
-header defines (`select`, `disconnect`, `len`); a byte no descriptor maps
-reads as 0, and the frontend says how many were mapped.
+else `MEM`). A region is the run of addresses its descriptor claims one after
+another from its start (with `select`, up to the lowest bit `select` names,
+and no more than `len`), so every byte of it is one the descriptor maps. It
+is read and written by offset; a region the map marks constant is not
+written. Memory is also read by the console's address, each byte from the
+first descriptor that claims it, by the mapping the libretro header defines
+(`select`, `disconnect`, `len`); a descriptor with no memory claims its
+addresses too, as a hole, before the descriptors that follow it. A byte no
+descriptor maps reads as 0, and the frontend says how many were mapped.
 
 A core that declared no map gets the blocks of `retro_get_memory_data`
 instead (system RAM, save RAM, video RAM, the clock), with no console
@@ -87,7 +91,11 @@ description, with no table of its own for each processor.
   group of bits (`N` at bit 31; `mode`, bits 0 to 4).
 - `register_read`, `register_write`: a value of up to 64 bits. A read returns
   false when the register holds no value now, as a saved status register
-  outside the mode it belongs to.
+  outside the mode it belongs to. Reading a register changes nothing in the
+  machine (an emulator whose own register read tests the interrupts when it
+  reads the status register must not be read that way). The program counter
+  is read and written as the address of the next instruction, so writing
+  back the value read moves nothing.
 - `next_instruction`: the address of the instruction the processor runs
   next. It need not be the program counter's value: a pipeline reads ahead.
 - `bus_read`, `bus_write`: memory as the processor's bus maps it, with none of
@@ -149,13 +157,16 @@ The rules:
    wakes and runs the first instruction it runs, or reaches the frame's end,
    which is reported as `RETROLAB_EXEC_FRAME_END`, with 0 or 1 instructions
    run.
-5. **An execute breakpoint fires before its instruction runs.** The first
-   instruction of a call is not checked against the breakpoint the call
-   before stopped at, so calling again goes past it. **A read or a write
-   breakpoint fires after the access**: the call returns once the
-   instruction that made it is done, or the events in which something other
-   than the processor made it (a DMA), and `accessed` is the first address
-   of the access. Breakpoints are checked in `RETROLAB_EXEC_RUN` only.
+5. **An execute breakpoint fires before its instruction runs.** When the
+   call before stopped before an instruction, that instruction, if it is
+   still the next, is not checked again, so calling again goes past it; an
+   instruction the program counter was moved to is checked as any other.
+   **A read or a write breakpoint fires after the access**: the call returns
+   once the instruction that made it is done, or the event in which
+   something other than the processor made it (a DMA), and `accessed` is the
+   first address of the access. When that event also ended the frame, the
+   next call only ends it. Breakpoints are checked in `RETROLAB_EXEC_RUN`
+   only.
 6. **States in the middle of a frame are the core's to allow.** A core that
    can save and load a state while a frame is stopped sets
    `RETROLAB_EXEC_STATE_MID_FRAME`; for one that cannot, the frontend
@@ -208,14 +219,21 @@ changes nothing in the machine.
   map's mapping, the families found and refused, the frame boundary, the
   breakpoint rules, the budget, states in the middle of a frame.
 - `tests/debug-core.test.mjs` is what a core that offers the families has to
-  pass, with any game: the processors' description, the bus read with no
-  effect, a frame run one instruction at a time against one run whole, a
+  pass, with any game: the processors' description, registers, the bus and
+  the disassembly read with no effect anywhere, the program counter as the
+  next instruction, a byte written through the bus read back through the
+  map, frames run one instruction at a time and through the run with nothing
+  armed against frames run whole, compared at every frame, a
   frame stopped and finished against one run whole, a breakpoint that stops
   before its instruction after the instructions single steps run, a write
   breakpoint on a byte the game changes and a read breakpoint over its RAM,
   read and write breakpoints that never fire leaving the machine as whole
-  frames do, the disassembly following the instructions in memory, the
-  budget, a state taken in the middle of a frame. It is the families' second
+  frames do, a write made outside the processor (named by `RL_WATCH`), the
+  disassembly following the instructions in memory, the budget, a state
+  taken in the middle of a frame. It is meant to run with games that use
+  interrupts, wait for them and use DMA, where an emulator's own loop is
+  easiest to get wrong: `tests/roms/make_gba_debug_testrom.py` writes two
+  such programs for the Game Boy Advance. It is the families' second
   consumer, after a frontend's debugger.
 
 ## Who implements it

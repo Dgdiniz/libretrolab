@@ -1869,12 +1869,12 @@ static void keep_memory_map(const struct retro_memory_map *map)
    host.debug.descriptor_count = count;
 }
 
-/* Whether a descriptor maps the address, as the libretro header defines it:
- * through `select` when it has one, else by its start and length. */
+/* Whether a descriptor claims the address, as the libretro header defines
+ * it: through `select` when it has one, else by its start and length. A
+ * descriptor with no memory claims its addresses too: the header gives them
+ * to it, as a hole, before any descriptor that follows. */
 static bool descriptor_claims(const struct retro_memory_descriptor *d, uint64_t address)
 {
-   if (!d->ptr)
-      return false;
    if (d->select)
       return (address & d->select) == (d->start & d->select);
    return address >= d->start && address - d->start < d->len;
@@ -1901,16 +1901,18 @@ static uint8_t *descriptor_byte(const struct retro_memory_descriptor *d, uint64_
    return (uint8_t *)d->ptr + d->offset + offset;
 }
 
-/* The addresses a descriptor claims from its start on: its length, or, for
- * one bounded only by `select`, the run of addresses below the lowest bit
- * `select` names. */
+/* The addresses a descriptor claims one after another from its start: with
+ * `select`, the run below the lowest bit it names (the next address has
+ * that bit set, and the descriptor does not claim it), and no more than its
+ * length when it gives one; without, its length. A region is walked over
+ * that run alone, so every address of it is one the descriptor claims. */
 static uint64_t descriptor_span(const struct retro_memory_descriptor *d)
 {
-   if (d->len)
+   uint64_t run;
+   if (!d->select)
       return d->len;
-   if (d->select)
-      return (uint64_t)(d->select & (~d->select + 1));
-   return 0;
+   run = (uint64_t)(d->select & (~d->select + 1));
+   return d->len && d->len < run ? d->len : run;
 }
 
 static const char *descriptor_name(const struct retro_memory_descriptor *d)
@@ -2072,7 +2074,8 @@ RL_API size_t rl_debug_region_write(unsigned index, double offset, const void *b
 
 /* Reads memory by the console's addresses, through the map: each byte from
  * the first descriptor that claims it, as libretro orders them. A byte no
- * descriptor maps reads as 0. Returns the bytes that were mapped. */
+ * descriptor claims, or one a descriptor with no memory claims first, reads
+ * as 0. Returns the bytes that were mapped. */
 RL_API size_t rl_debug_memory_read(double address, void *buffer, size_t length)
 {
    uint8_t *bytes = (uint8_t *)buffer;
@@ -2084,11 +2087,14 @@ RL_API size_t rl_debug_memory_read(double address, void *buffer, size_t length)
       uint64_t at = (uint64_t)address + i;
       bytes[i] = 0;
       for (d = 0; d < host.debug.descriptor_count; d++) {
-         if (descriptor_claims(&host.debug.descriptors[d], at)) {
-            bytes[i] = *descriptor_byte(&host.debug.descriptors[d], at);
+         const struct retro_memory_descriptor *descriptor = &host.debug.descriptors[d];
+         if (!descriptor_claims(descriptor, at))
+            continue;
+         if (descriptor->ptr) {
+            bytes[i] = *descriptor_byte(descriptor, at);
             mapped++;
-            break;
          }
+         break;
       }
    }
    return mapped;
@@ -2328,8 +2334,17 @@ RL_API int rl_debug_mid_frame(void)
 RL_API int rl_debug_run(int mode, unsigned cpu, double budget)
 {
    struct retrolab_exec_result result;
+   unsigned cpus;
    if (!host.game_loaded || !host.debug.exec)
       return 0;
+   /* A mode or a processor the core does not know is refused before a frame
+    * starts: starting one hands the core the input for the next frame. */
+   cpus = host.debug.cpu ? host.debug.cpu->cpu_count() : 1;
+   if (mode < RETROLAB_EXEC_RUN || mode > RETROLAB_EXEC_FINISH_FRAME || cpu >= cpus) {
+      memset(&host.debug.result, 0, sizeof(host.debug.result));
+      host.debug.result.reason = RETROLAB_EXEC_ERROR;
+      return RETROLAB_EXEC_ERROR;
+   }
    if (!host.debug.mid_frame)
       begin_frame(true, RETRO_EXECUTION_PHASE_RETAINED);
    memset(&result, 0, sizeof(result));

@@ -7,7 +7,11 @@
 // A family the core does not offer skips its checks; a table the core offers
 // with another size or version than asked for fails. RL_FRAMES (60 unless
 // set) is how many frames the comparisons run. When the core needs a BIOS,
-// RL_SYSTEM names the files, separated by commas.
+// RL_SYSTEM names the files, separated by commas. RL_WATCH names an address
+// the game writes from outside the processor (a DMA) in every frame, for the
+// check that such a write stops the run. Run it with games that use
+// interrupts, wait for them and use DMA: tests/roms/make_gba_debug_testrom.py
+// writes two such programs for the Game Boy Advance.
 //
 // SPDX-License-Identifier: MIT
 import assert from 'node:assert/strict'
@@ -25,6 +29,7 @@ const files = Object.fromEntries(
   (process.env.RL_SYSTEM ?? '').split(',').filter(Boolean).map((path) => [basename(path), readFileSync(resolve(path))]),
 )
 const FRAMES = Number(process.env.RL_FRAMES ?? '60')
+const WATCH = process.env.RL_WATCH ? Number(process.env.RL_WATCH) : null
 const CLOCK = { startMs: Date.UTC(2026, 0, 1, 12, 0, 0), utcOffsetSeconds: 0, held: true }
 const boot = () =>
   HostedCore.create(createModule, { game: new Uint8Array(game), name: basename(gamePath), files, clock: CLOCK })
@@ -78,6 +83,18 @@ test('a register the core reads keeps its value across a write of the same value
   assert.equal(core.readRegister(0, index), before)
 })
 
+test('reading the registers and the next instruction changes nothing in the machine', { skip: skipUnless('cpu') }, async () => {
+  const core = await boot()
+  const registers = core.registers(0)
+  for (let frame = 0; frame < 30; frame++) {
+    core.runFrame()
+    const before = core.stateHash()
+    registers.forEach((_, r) => core.readRegister(0, r))
+    core.nextInstruction(0)
+    assert.equal(core.stateHash(), before, `after frame ${frame + 1}`)
+  }
+})
+
 test('reading the bus changes nothing in the machine', { skip: skipUnless('cpu') }, async () => {
   const read = await boot()
   const untouched = await boot()
@@ -89,15 +106,22 @@ test('reading the bus changes nothing in the machine', { skip: skipUnless('cpu')
   assert.equal(read.stateHash(), untouched.stateHash())
 })
 
-test('a frame run one instruction at a time leaves the same machine as a frame run whole', { skip: skipUnless('exec') }, async () => {
+test('a frame run one instruction at a time, or through the run with nothing armed, leaves the same machine as a frame run whole', { skip: skipUnless('exec') }, async () => {
+  // Compared at every frame's end: two machines that part inside a frame can
+  // meet again at the next interrupt, and a comparison at the end alone
+  // would miss it.
   const stepped = await boot()
+  const ran = await boot()
   const whole = await boot()
   for (let frame = 0; frame < FRAMES; frame++) {
     whole.runFrame()
     stepFrame(stepped)
+    assert.equal(ran.debugRun('run').reason, 'frame-end')
+    const expected = whole.stateHash()
+    assert.equal(stepped.stateHash(), expected, `stepped, frame ${frame + 1}`)
+    assert.equal(ran.stateHash(), expected, `run, frame ${frame + 1}`)
   }
   assert.equal(stepped.frameCount, whole.frameCount)
-  assert.equal(stepped.stateHash(), whole.stateHash())
 })
 
 test('a budget gives control back inside the frame', { skip: skipUnless('exec') }, async () => {
@@ -128,13 +152,16 @@ test('a frame stopped in the middle, then asked for whole, is finished and not r
   assert.equal(stopped.stateHash(), whole.stateHash())
 })
 
-test('an execute breakpoint stops before its instruction, where the instructions before it ran, and calling again goes past it', { skip: skipUnless('exec', 'break') }, async () => {
-  // The instructions the processor runs, a frame in, in order: a breakpoint
-  // on every address stops before each one, and each call runs one. (The
-  // next instruction read before a step is not always the one the step runs:
-  // a processor waiting for an interrupt runs the interrupt's code first.)
-  // A game may wait for whole frames running almost nothing: the frame
-  // traced is the first, from the second on, that runs 8 instructions.
+/**
+ * The instructions the processor runs in a frame, in order, and how many
+ * frames come before it: a breakpoint on every address stops before each
+ * one, and each call runs one. (The next instruction read before a step is
+ * not always the one the step runs: a processor waiting for an interrupt
+ * runs the interrupt's code first.) A game may wait for whole frames running
+ * almost nothing: the frame traced is the first, from the second on, that
+ * runs 8 instructions.
+ */
+async function traceFrame() {
   const traced = await boot()
   const everywhere = 2 ** Math.min(traced.cpus[0].addressBits, 52) - 1
   let frames = 0
@@ -157,6 +184,11 @@ test('an execute breakpoint stops before its instruction, where the instructions
     assert.equal(traced.loadState(state), true)
   }
   assert.ok(addresses.length >= 8, 'a frame that runs 8 instructions')
+  return { frames, addresses }
+}
+
+test('an execute breakpoint stops before its instruction, where the instructions before it ran, and calling again goes past it', { skip: skipUnless('exec', 'break') }, async () => {
+  const { frames, addresses } = await traceFrame()
   const target = addresses[Math.floor(addresses.length / 2)]
   const before = addresses.indexOf(target)
 
@@ -285,8 +317,110 @@ test('a read or write breakpoint that never fires leaves the machine as frames r
   for (let frame = 0; frame < FRAMES; frame++) {
     whole.runFrame()
     assert.equal(watched.debugRun('run').reason, 'frame-end')
+    assert.equal(watched.stateHash(), whole.stateHash(), `frame ${frame + 1}`)
   }
-  assert.equal(watched.stateHash(), whole.stateHash())
+})
+
+test('calling again goes past only the instruction the call before stopped at', { skip: skipUnless('cpu', 'exec', 'break') }, async (t) => {
+  const core = await boot()
+  const pc = core.registers(0).findIndex((r) => r.pc && !r.readOnly)
+  if (pc < 0) {
+    t.skip('the core offers no program counter to write')
+    return
+  }
+  const { frames, addresses } = await traceFrame()
+  // Two instructions that run once each, the first before the second.
+  const once = addresses.filter((a) => addresses.indexOf(a) === addresses.lastIndexOf(a))
+  if (once.length < 2) {
+    t.skip('the frame traced runs no two instructions once each')
+    return
+  }
+  const [first, second] = once
+  for (let frame = 0; frame < frames; frame++) core.runFrame()
+  core.setBreakpoints([
+    { cpu: 0, kinds: ['execute'], first },
+    { cpu: 0, kinds: ['execute'], first: second },
+  ])
+  assert.equal(core.debugRun('run').address, first)
+  assert.equal(core.debugRun('run').address, second)
+  // Sent back to the first: it is not the instruction the call before
+  // stopped at, so its breakpoint fires before anything runs.
+  assert.equal(core.writeRegister(0, pc, first), true)
+  const again = core.debugRun('run')
+  assert.equal(again.reason, 'break')
+  assert.equal(again.address, first)
+  assert.equal(again.executed, 0)
+})
+
+test('the program counter reads as the next instruction, and writing it back moves nothing', { skip: skipUnless('cpu') }, async (t) => {
+  const core = await boot()
+  for (let frame = 0; frame < 3; frame++) core.runFrame()
+  const pc = core.registers(0).findIndex((r) => r.pc)
+  if (pc < 0) {
+    t.skip('the core names no program counter')
+    return
+  }
+  const value = core.readRegister(0, pc)
+  assert.equal(Number(value), core.nextInstruction(0))
+  if (core.registers(0)[pc].readOnly) return
+  assert.equal(core.writeRegister(0, pc, value), true)
+  assert.equal(core.nextInstruction(0), Number(value))
+  assert.equal(core.readRegister(0, pc), value)
+})
+
+test('reading the bus anywhere, and the disassembly there, changes nothing in the machine', { skip: skipUnless('cpu') }, async () => {
+  const read = await boot()
+  const untouched = await boot()
+  for (let frame = 0; frame < 3; frame++) {
+    read.runFrame()
+    untouched.runFrame()
+  }
+  // 256 places spread over the whole address space.
+  const bits = read.cpus[0].addressBits
+  const spacing = 2 ** Math.max(Math.min(bits, 52) - 8, 0)
+  for (let i = 0; i < 256; i++) {
+    read.busRead(0, i * spacing, 16)
+    if (read.debugFamilies.disasm) read.disassemble(0, i * spacing, 4)
+  }
+  for (let frame = 0; frame < 3; frame++) {
+    read.runFrame()
+    untouched.runFrame()
+  }
+  assert.equal(read.stateHash(), untouched.stateHash())
+})
+
+test('a byte written through the bus reads back through the memory map', { skip: skipUnless('cpu', 'memory') }, async () => {
+  const core = await boot()
+  core.runFrame()
+  for (const region of core.memoryRegions.filter((r) => r.addressed)) {
+    const at = region.start
+    const before = core.busRead(0, at, 1)
+    if (before.length !== 1) continue
+    const value = before[0] ^ 0x5a
+    if (core.busWrite(0, at, new Uint8Array([value])) !== 1) continue
+    assert.equal(core.busRead(0, at, 1)[0], value, `${region.name}, by the bus`)
+    const mapped = core.readMemory(at, 1)
+    if (mapped.mapped === 1) assert.equal(mapped.bytes[0], value, `${region.name}, by the map`)
+    core.busWrite(0, at, before)
+  }
+})
+
+test('a write made outside the processor (RL_WATCH) stops the run, and the frame still ends', { skip: WATCH === null ? 'RL_WATCH names no address' : skipUnless('exec', 'break') }, async () => {
+  const core = await boot()
+  core.runFrame()
+  assert.equal(core.setBreakpoints([{ cpu: 0, kinds: ['write'], first: WATCH }]), true)
+  const hit = core.debugRun('run')
+  assert.equal(hit.reason, 'break')
+  assert.equal(hit.access, 'write')
+  assert.ok(hit.accessed <= WATCH && hit.accessed + 4 > WATCH)
+  let stops = 1
+  let result
+  do {
+    result = core.debugRun('run')
+    if (result.reason === 'break') stops++
+  } while (result.reason !== 'frame-end' && stops < 1000)
+  assert.equal(result.reason, 'frame-end')
+  assert.ok(stops > 1, 'the write stops the run each time it is made')
 })
 
 test('a breakpoint never reached lets the frame end', { skip: skipUnless('exec', 'break') }, async () => {
@@ -332,7 +466,9 @@ test('a state taken while a frame is stopped loads there, and the two machines g
     first.runFrame()
     second.runFrame()
   }
-  first.debugRun('run', { budget: 777 })
+  // Stopped a few instructions into a frame; a game that waits through most
+  // of its frames may run none in some.
+  for (let tries = 0; tries < 60 && !first.midFrame; tries++) first.debugRun('run', { budget: 3 })
   assert.equal(first.midFrame, true)
   const state = first.saveState()
   assert.equal(second.loadState(state), true)

@@ -83,7 +83,8 @@ struct retrolab_cpu_info
 };
 
 /* What a register is for. */
-#define RETROLAB_REGISTER_PC        (1u << 0) /* the program counter, as the processor holds it */
+#define RETROLAB_REGISTER_PC        (1u << 0) /* the program counter, read and written as the
+                                               * address of the next instruction */
 #define RETROLAB_REGISTER_SP        (1u << 1) /* the stack pointer */
 #define RETROLAB_REGISTER_FLAGS     (1u << 2) /* holds the processor's flags */
 #define RETROLAB_REGISTER_READ_ONLY (1u << 3) /* register_write refuses it */
@@ -120,7 +121,8 @@ struct retrolab_debug_cpu_v1
          struct retrolab_register_field *info);
 
    /* false when the register holds no value now: a register that exists
-    * only in some modes of the processor. */
+    * only in some modes of the processor. Reading a register changes
+    * nothing in the machine. */
    bool (RETRO_CALLCONV *register_read)(uint32_t cpu, uint32_t reg, uint64_t *value);
    bool (RETRO_CALLCONV *register_write)(uint32_t cpu, uint32_t reg, uint64_t value);
 
@@ -185,13 +187,14 @@ struct retrolab_debug_exec_v1
     * RETROLAB_EXEC_FRAME_END, also for a step: a processor waiting for an
     * interrupt runs no instruction, and one step then passes the time until
     * it wakes, which can be the frame's end. An execute breakpoint fires
-    * before its instruction runs; the first instruction of a call is not
-    * checked against the breakpoint the call before stopped at, so calling
-    * again goes past it. A read or a write breakpoint fires after the access:
-    * the call returns once the instruction that made it is done, or the
-    * events in which something else made it (a DMA). Breakpoints are checked
-    * in RETROLAB_EXEC_RUN only. Returns false when the mode or the processor
-    * is not one the core knows. */
+    * before its instruction runs; when the call before stopped before an
+    * instruction, that instruction, if it is still the next, is not checked
+    * again, so calling again goes past it. A read or a write breakpoint fires
+    * after the access: the call returns once the instruction that made it is
+    * done, or the event in which something else made it (a DMA); if that
+    * event also ended the frame, the next call only ends it. Breakpoints are
+    * checked in RETROLAB_EXEC_RUN only. Returns false when the mode or the
+    * processor is not one the core knows. */
    bool (RETRO_CALLCONV *run)(uint32_t mode, uint32_t cpu, uint64_t budget,
          struct retrolab_exec_result *result);
 };
