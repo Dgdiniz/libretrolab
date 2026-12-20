@@ -19,9 +19,10 @@ Debugging comes in steps, each useful alone:
 |---|---|---|
 | 0, memory | memory viewed, edited and searched; pause and frame advance | nothing: the frontend answers it from libretro's memory map |
 | 1, processor | registers, single steps, breakpoints at an address | `retrolab.debug.cpu`, `retrolab.debug.exec`, `retrolab.debug.break` (execute) |
-| 2, code | read and write breakpoints, disassembly, an instruction log, the call stack | read and write in `retrolab.debug.break`; families still to be written |
+| 2, code | read and write breakpoints, disassembly, an instruction log, the call stack | read and write in `retrolab.debug.break`; for the rest, families still to be written |
 
-This draft defines steps 0 and 1.
+This draft defines steps 0 and 1, and the read and write breakpoints of
+step 2.
 
 ## The way in
 
@@ -150,8 +151,11 @@ The rules:
    run.
 5. **An execute breakpoint fires before its instruction runs.** The first
    instruction of a call is not checked against the breakpoint the call
-   before stopped at, so calling again goes past it. Breakpoints are checked
-   in `RETROLAB_EXEC_RUN` only.
+   before stopped at, so calling again goes past it. **A read or a write
+   breakpoint fires after the access**: the call returns once the
+   instruction that made it is done, or the events in which something other
+   than the processor made it (a DMA), and `accessed` is the first address
+   of the access. Breakpoints are checked in `RETROLAB_EXEC_RUN` only.
 6. **States in the middle of a frame are the core's to allow.** A core that
    can save and load a state while a frame is stopped sets
    `RETROLAB_EXEC_STATE_MID_FRAME`; for one that cannot, the frontend
@@ -188,8 +192,10 @@ disarms.
   pass, with any game: the processors' description, the bus read with no
   effect, a frame run one instruction at a time against one run whole, a
   frame stopped and finished against one run whole, a breakpoint that stops
-  before its instruction after the instructions single steps run, the
-  budget, a state taken in the middle of a frame. It is the families' second
+  before its instruction after the instructions single steps run, a write
+  breakpoint on a byte the game changes and a read breakpoint over its RAM,
+  read and write breakpoints that never fire leaving the machine as whole
+  frames do, the budget, a state taken in the middle of a frame. It is the families' second
   consumer, after a frontend's debugger.
 
 ## Who implements it
@@ -198,10 +204,11 @@ disarms.
   that declares a memory map, and passes the other families to a frontend
   as plain functions (`host/src/rl_host.h`).
 - mGBA, in the `retrolab` branch of our fork, offers `retrolab.debug.cpu`,
-  `.exec` and `.break` (execute) for Game Boy Advance games.
+  `.exec` and `.break` (execute, read and write) for Game Boy Advance games,
+  and names the areas of its memory map.
 
 ## Not in this draft
 
-Read and write breakpoints, disassembly, the instruction log and the call
-stack (step 2); and `retrolab.debug.console`, `.video`, `.audio` and
-`retrolab.capture`, which are names kept for interfaces with no consumer yet.
+Disassembly, the instruction log and the call stack (the rest of step 2);
+and `retrolab.debug.console`, `.video`, `.audio` and `retrolab.capture`,
+which are names kept for interfaces with no consumer yet.

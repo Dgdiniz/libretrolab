@@ -166,7 +166,7 @@ struct retrolab_exec_result
    uint64_t executed;   /* the instructions the call ran, on every processor */
    uint32_t breakpoint; /* for a breakpoint: its place in the list last set */
    uint32_t access;     /* for a breakpoint: RETROLAB_BREAK_EXECUTE, _READ or _WRITE */
-   uint64_t accessed;   /* for a read or a write: the address accessed */
+   uint64_t accessed;   /* for a read or a write: the first address of the access */
 };
 
 /* What the core allows while a frame is stopped in the middle. */
@@ -187,9 +187,11 @@ struct retrolab_debug_exec_v1
     * it wakes, which can be the frame's end. An execute breakpoint fires
     * before its instruction runs; the first instruction of a call is not
     * checked against the breakpoint the call before stopped at, so calling
-    * again goes past it. Breakpoints are checked in RETROLAB_EXEC_RUN only.
-    * Returns false when the mode or the processor is not one the core
-    * knows. */
+    * again goes past it. A read or a write breakpoint fires after the access:
+    * the call returns once the instruction that made it is done, or the
+    * events in which something else made it (a DMA). Breakpoints are checked
+    * in RETROLAB_EXEC_RUN only. Returns false when the mode or the processor
+    * is not one the core knows. */
    bool (RETRO_CALLCONV *run)(uint32_t mode, uint32_t cpu, uint64_t budget,
          struct retrolab_exec_result *result);
 };

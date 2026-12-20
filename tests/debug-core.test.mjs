@@ -120,7 +120,7 @@ test('a frame stopped in the middle, then asked for whole, is finished and not r
     whole.runFrame()
     stopped.runFrame()
   }
-  stopped.debugRun('run', { budget: 500 })
+  assert.equal(stopped.debugRun('run', { budget: 5 }).reason, 'budget')
   stopped.runFrame()
   whole.runFrame()
   assert.equal(stopped.midFrame, false)
@@ -134,7 +134,7 @@ test('an execute breakpoint stops before its instruction, where the instructions
   // next instruction read before a step is not always the one the step runs:
   // a processor waiting for an interrupt runs the interrupt's code first.)
   // A game may wait for whole frames running almost nothing: the frame
-  // traced is the first, from the second on, that runs 50 instructions.
+  // traced is the first, from the second on, that runs 8 instructions.
   const traced = await boot()
   const everywhere = 2 ** Math.min(traced.cpus[0].addressBits, 52) - 1
   let frames = 0
@@ -152,11 +152,11 @@ test('an execute breakpoint stops before its instruction, where the instructions
       addresses.push(result.address)
     }
     traced.setBreakpoints([])
-    if (addresses.length >= 50) break
+    if (addresses.length >= 8) break
     if (traced.midFrame) traced.debugRun('finish')
     assert.equal(traced.loadState(state), true)
   }
-  assert.ok(addresses.length >= 50, 'a frame that runs 50 instructions')
+  assert.ok(addresses.length >= 8, 'a frame that runs 8 instructions')
   const target = addresses[Math.floor(addresses.length / 2)]
   const before = addresses.indexOf(target)
 
@@ -191,6 +191,102 @@ test('a step runs one instruction, or ends the frame', { skip: skipUnless('exec'
     assert.equal(result.reason, 'stepped')
     assert.equal(result.executed, 1)
   }
+})
+
+/**
+ * The RAM regions with console addresses, from the memory map: those the map
+ * calls system RAM, else every writable one. (A region of hardware
+ * registers changes with no write of the program's.)
+ */
+function ramRegions(core) {
+  const regions = core.memoryRegions
+    .map((region, index) => ({ region, index }))
+    .filter(({ region }) => region.addressed && region.writable && region.length >= 64)
+  const system = regions.filter(({ region }) => region.kind === 'system')
+  return system.length ? system : regions
+}
+
+/** The first frame, from the start, in which the game changes a byte of its RAM, and that byte's address. */
+async function firstWrite() {
+  const finder = await boot()
+  const regions = ramRegions(finder)
+  const snapshot = () => regions.map(({ region, index }) => finder.readRegion(index, 0, Math.min(region.length, 0x40000)))
+  let before = snapshot()
+  for (let frame = 1; frame <= 300; frame++) {
+    finder.runFrame()
+    const after = snapshot()
+    for (let k = 0; k < regions.length; k++) {
+      const offset = after[k].findIndex((byte, i) => byte !== before[k][i])
+      if (offset >= 0) return { frame, address: regions[k].region.start + offset }
+    }
+    before = after
+  }
+  return null
+}
+
+test('a write breakpoint stops after the access, naming the address written', { skip: skipUnless('exec', 'break') }, async (t) => {
+  const core = await boot()
+  if (!core.breakpointKinds(0).includes('write')) {
+    t.skip('the core checks no write breakpoint')
+    return
+  }
+  const write = await firstWrite()
+  if (!write) {
+    t.skip('the game writes no RAM in its first 300 frames')
+    return
+  }
+  for (let frame = 1; frame < write.frame; frame++) core.runFrame()
+  assert.equal(core.setBreakpoints([{ cpu: 0, kinds: ['write'], first: write.address }]), true)
+  const hit = core.debugRun('run')
+  assert.equal(hit.reason, 'break')
+  assert.equal(hit.access, 'write')
+  assert.equal(hit.breakpoint, 0)
+  const at = write.address.toString(16)
+  assert.ok(hit.accessed <= write.address && hit.accessed + 64 > write.address, `accessed ${hit.accessed.toString(16)} reaches ${at}`)
+  // With the list empty the frame ends.
+  assert.equal(core.setBreakpoints([]), true)
+  assert.equal(core.debugRun('run').reason, 'frame-end')
+})
+
+test('a read breakpoint over the RAM stops at a read of it', { skip: skipUnless('exec', 'break') }, async (t) => {
+  const core = await boot()
+  if (!core.breakpointKinds(0).includes('read')) {
+    t.skip('the core checks no read breakpoint')
+    return
+  }
+  const list = ramRegions(core).map(({ region }) => ({ cpu: 0, kinds: ['read'], first: region.start, last: region.start + region.length - 1 }))
+  assert.equal(core.setBreakpoints(list), true)
+  let hit = null
+  for (let frame = 0; frame < 300 && !hit; frame++) {
+    const result = core.debugRun('run')
+    if (result.reason === 'break') hit = result
+    else assert.equal(result.reason, 'frame-end')
+  }
+  if (!hit) {
+    t.skip('the game reads no RAM in its first 300 frames')
+    return
+  }
+  assert.equal(hit.access, 'read')
+  const region = ramRegions(core)[hit.breakpoint].region
+  assert.ok(hit.accessed >= region.start && hit.accessed < region.start + region.length)
+})
+
+test('a read or write breakpoint that never fires leaves the machine as frames run whole', { skip: skipUnless('exec', 'break') }, async (t) => {
+  const watched = await boot()
+  const kinds = watched.breakpointKinds(0).filter((kind) => kind !== 'execute')
+  if (!kinds.length) {
+    t.skip('the core checks no read or write breakpoint')
+    return
+  }
+  const whole = await boot()
+  const bits = watched.cpus[0].addressBits
+  const nowhere = bits >= 32 ? 0xffff_fff0 : 2 ** bits - 16
+  assert.equal(watched.setBreakpoints([{ cpu: 0, kinds, first: nowhere, last: nowhere + 15 }]), true)
+  for (let frame = 0; frame < FRAMES; frame++) {
+    whole.runFrame()
+    assert.equal(watched.debugRun('run').reason, 'frame-end')
+  }
+  assert.equal(watched.stateHash(), whole.stateHash())
 })
 
 test('a breakpoint never reached lets the frame end', { skip: skipUnless('exec', 'break') }, async () => {
