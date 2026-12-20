@@ -46,6 +46,15 @@ export function clockOfThisComputer(now = new Date()) {
   }
 }
 
+// What rl_host.h and libretrolab.h number.
+const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8 }
+const REGION_FLAGS = { writable: 1, system: 2, save: 4, video: 8, addressed: 16, bigEndian: 32 }
+const REGISTER_FLAGS = { pc: 1, sp: 2, flags: 4, readOnly: 8 }
+const EXEC_MODES = { run: 1, step: 2, finish: 3 }
+const EXEC_REASONS = { 1: 'frame-end', 2: 'break', 3: 'stepped', 4: 'budget', 5: 'error' }
+const BREAK_KINDS = { execute: 1, read: 2, write: 4 }
+const ACCESS_NAMES = { 1: 'execute', 2: 'read', 4: 'write' }
+
 export class HostedCore {
   /**
    * @param {(options?: object) => Promise<object>} createModule the module's factory
@@ -429,6 +438,242 @@ export class HostedCore {
     const size = m._rl_memory_size(id)
     const at = m._rl_memory_data(id)
     return at && size ? m.HEAPU8.subarray(at, at + size) : null
+  }
+
+  // ---- the debugger --------------------------------------------------------
+  //
+  // Memory is answered by the host from the core's memory map (or, with none,
+  // its RAM, SRAM, VRAM and RTC blocks); processors, running in pieces of a
+  // frame and breakpoints come from the core when it offers them. Addresses
+  // are numbers, exact up to 2^53.
+
+  /** What the loaded game offers a debugger: memory, cpu, exec, break. */
+  get debugFamilies() {
+    const bits = this.module._rl_debug_families()
+    return {
+      memory: !!(bits & DEBUG_FAMILIES.memory),
+      cpu: !!(bits & DEBUG_FAMILIES.cpu),
+      exec: !!(bits & DEBUG_FAMILIES.exec),
+      break: !!(bits & DEBUG_FAMILIES.break),
+    }
+  }
+
+  /** The families the core offered with a table of another size or version. */
+  get debugRefused() {
+    const bits = this.module._rl_debug_refused()
+    return Object.keys(DEBUG_FAMILIES).filter((name) => bits & DEBUG_FAMILIES[name])
+  }
+
+  /**
+   * The memory regions: { name, start, length, writable, addressed, kind,
+   * bigEndian }. `addressed` says `start` is an address of the console; a
+   * region of a core with no memory map has none.
+   */
+  get memoryRegions() {
+    const m = this.module
+    const regions = []
+    const count = m._rl_debug_region_count()
+    for (let i = 0; i < count; i++) {
+      const flags = m._rl_debug_region_flags(i)
+      regions.push({
+        name: m.UTF8ToString(m._rl_debug_region_name(i)),
+        start: m._rl_debug_region_start(i),
+        length: m._rl_debug_region_length(i),
+        writable: !!(flags & REGION_FLAGS.writable),
+        addressed: !!(flags & REGION_FLAGS.addressed),
+        kind: flags & REGION_FLAGS.video ? 'video' : flags & REGION_FLAGS.save ? 'save'
+          : flags & REGION_FLAGS.system ? 'system' : null,
+        bigEndian: !!(flags & REGION_FLAGS.bigEndian),
+      })
+    }
+    return regions
+  }
+
+  #withBuffer(length, use) {
+    const m = this.module
+    const at = m._rl_alloc(Math.max(1, length))
+    try {
+      return use(at)
+    } finally {
+      m._rl_free(at)
+    }
+  }
+
+  /** A region's bytes from `offset`: fewer than asked at its end. */
+  readRegion(index, offset, length) {
+    return this.#withBuffer(length, (at) => {
+      const done = this.module._rl_debug_region_read(index, offset, at, length)
+      return this.module.HEAPU8.slice(at, at + done)
+    })
+  }
+
+  /** Writes bytes into a region from `offset`; returns how many it took. */
+  writeRegion(index, offset, bytes) {
+    return this.#withBuffer(bytes.length, (at) => {
+      this.module.HEAPU8.set(bytes, at)
+      return this.module._rl_debug_region_write(index, offset, at, bytes.length)
+    })
+  }
+
+  /**
+   * Memory by the console's addresses, through the memory map: { bytes,
+   * mapped }, a byte no region maps reading as 0.
+   */
+  readMemory(address, length) {
+    return this.#withBuffer(length, (at) => {
+      const mapped = this.module._rl_debug_memory_read(address, at, length)
+      return { bytes: this.module.HEAPU8.slice(at, at + length), mapped }
+    })
+  }
+
+  /** The processors: { name, architecture, addressBits, steppable }. */
+  get cpus() {
+    const m = this.module
+    const cpus = []
+    const count = m._rl_debug_cpu_count()
+    for (let i = 0; i < count; i++) {
+      cpus.push({
+        name: m.UTF8ToString(m._rl_debug_cpu_name(i)),
+        architecture: m.UTF8ToString(m._rl_debug_cpu_architecture(i)),
+        addressBits: m._rl_debug_cpu_address_bits(i),
+        steppable: !!(m._rl_debug_cpu_flags(i) & 1),
+      })
+    }
+    return cpus
+  }
+
+  /**
+   * A processor's registers: { name, group, bits, pc, sp, flags, readOnly,
+   * fields: [{ name, lowBit, bits }] }.
+   */
+  registers(cpu) {
+    const m = this.module
+    const registers = []
+    const count = m._rl_debug_register_count(cpu)
+    for (let r = 0; r < count; r++) {
+      const flags = m._rl_debug_register_flags(cpu, r)
+      const fields = []
+      const fieldCount = m._rl_debug_field_count(cpu, r)
+      for (let f = 0; f < fieldCount; f++) {
+        fields.push({
+          name: m.UTF8ToString(m._rl_debug_field_name(cpu, r, f)),
+          lowBit: m._rl_debug_field_low_bit(cpu, r, f),
+          bits: m._rl_debug_field_bits(cpu, r, f),
+        })
+      }
+      registers.push({
+        name: m.UTF8ToString(m._rl_debug_register_name(cpu, r)),
+        group: m.UTF8ToString(m._rl_debug_register_group(cpu, r)),
+        bits: m._rl_debug_register_bits(cpu, r),
+        pc: !!(flags & REGISTER_FLAGS.pc),
+        sp: !!(flags & REGISTER_FLAGS.sp),
+        flags: !!(flags & REGISTER_FLAGS.flags),
+        readOnly: !!(flags & REGISTER_FLAGS.readOnly),
+        fields,
+      })
+    }
+    return registers
+  }
+
+  /** A register's value as a BigInt, or null when it holds none now. */
+  readRegister(cpu, reg) {
+    const m = this.module
+    if (!this.halvesAt) this.halvesAt = m._rl_alloc(8)
+    if (!m._rl_debug_register_read(cpu, reg, this.halvesAt)) return null
+    const view = new DataView(m.HEAPU8.buffer, this.halvesAt, 8)
+    return (BigInt(view.getUint32(4, true)) << 32n) | BigInt(view.getUint32(0, true))
+  }
+
+  /** Writes a register (a number or a BigInt); true when the core took it. */
+  writeRegister(cpu, reg, value) {
+    const v = BigInt.asUintN(64, BigInt(value))
+    return !!this.module._rl_debug_register_write(cpu, reg, Number(v & 0xffffffffn), Number(v >> 32n))
+  }
+
+  /** The address of the processor's next instruction, or null. */
+  nextInstruction(cpu) {
+    const address = this.module._rl_debug_next_instruction(cpu)
+    return address < 0 ? null : address
+  }
+
+  /** Memory as the processor's bus maps it, with no effect on the machine. */
+  busRead(cpu, address, length) {
+    return this.#withBuffer(length, (at) => {
+      const done = this.module._rl_debug_bus_read(cpu, address, at, length)
+      return this.module.HEAPU8.slice(at, at + done)
+    })
+  }
+
+  busWrite(cpu, address, bytes) {
+    return this.#withBuffer(bytes.length, (at) => {
+      this.module.HEAPU8.set(bytes, at)
+      return this.module._rl_debug_bus_write(cpu, address, at, bytes.length)
+    })
+  }
+
+  /** Whether a state can be saved and loaded while a frame is stopped in the middle. */
+  get statesMidFrame() {
+    return !!(this.module._rl_debug_exec_flags() & 1)
+  }
+
+  /** Whether a frame is stopped in the middle. */
+  get midFrame() {
+    return !!this.module._rl_debug_mid_frame()
+  }
+
+  /**
+   * Runs as `mode` asks ('run', 'step' or 'finish'), `budget` instructions at
+   * most (0: no limit but the frame's end), and says why it stopped:
+   * { reason, cpu, address, executed, breakpoint, access, accessed }, with
+   * `reason` one of 'frame-end', 'break', 'stepped', 'budget', 'error'. When
+   * the frame ends its samples are queued, as runFrame queues them.
+   */
+  debugRun(mode, { cpu = 0, budget = 0 } = {}) {
+    const m = this.module
+    if (!(mode in EXEC_MODES)) throw new Error(`no such mode: ${mode}`)
+    const code = m._rl_debug_run(EXEC_MODES[mode], cpu, budget)
+    if (code === 0) throw new Error('the core runs in no pieces smaller than a frame')
+    const reason = EXEC_REASONS[code] ?? 'error'
+    if (reason === 'frame-end') {
+      const frames = m._rl_audio_frames()
+      if (frames > 0) this.#queueSamples(m._rl_audio_data(), frames * 2)
+    }
+    return {
+      reason,
+      cpu: m._rl_debug_result_cpu(),
+      address: m._rl_debug_result_address(),
+      executed: m._rl_debug_result_executed(),
+      breakpoint: reason === 'break' ? m._rl_debug_result_breakpoint() : null,
+      access: reason === 'break' ? ACCESS_NAMES[m._rl_debug_result_access()] ?? null : null,
+      accessed: reason === 'break' ? m._rl_debug_result_accessed() : null,
+    }
+  }
+
+  /** The kinds of breakpoint the core checks on a processor: 'execute', 'read', 'write'. */
+  breakpointKinds(cpu) {
+    const bits = this.module._rl_debug_break_kinds(cpu)
+    return Object.keys(BREAK_KINDS).filter((kind) => bits & BREAK_KINDS[kind])
+  }
+
+  /**
+   * Replaces the breakpoints: [{ cpu, kinds: ['execute' ...], first, last }].
+   * An empty list disarms. Returns true when the core took the list.
+   */
+  setBreakpoints(list) {
+    const words = new Uint32Array(list.length * 6)
+    list.forEach((b, i) => {
+      const kinds = b.kinds.reduce((bits, kind) => {
+        if (!(kind in BREAK_KINDS)) throw new Error(`no such kind of breakpoint: ${kind}`)
+        return bits | BREAK_KINDS[kind]
+      }, 0)
+      const last = b.last ?? b.first
+      words.set([b.cpu ?? 0, kinds, b.first % 2 ** 32, Math.floor(b.first / 2 ** 32),
+        last % 2 ** 32, Math.floor(last / 2 ** 32)], i * 6)
+    })
+    return this.#withBuffer(words.byteLength, (at) => {
+      this.module.HEAPU8.set(new Uint8Array(words.buffer), at)
+      return !!this.module._rl_debug_set_breakpoints(at, list.length)
+    })
   }
 
   // ---- discs -------------------------------------------------------------

@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "libretro.h"
+#include "libretrolab.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -181,11 +182,31 @@ static struct {
    bool zone_set;
    struct retro_calendar_zone zone;
 
+   /* the debugger: the core's door to its extensions, the interfaces asked
+    * through it for the loaded game, the memory map the core declared, and
+    * a frame stopped in the middle */
+   struct {
+      retro_get_proc_address_t get_proc_address;
+      const struct retrolab_debug_cpu_v1 *cpu;
+      const struct retrolab_debug_exec_v1 *exec;
+      const struct retrolab_debug_break_v1 *breaks;
+      unsigned refused; /* RL_DEBUG_ families whose table said another size or version */
+      struct retro_memory_descriptor *descriptors;
+      char **addrspaces;
+      unsigned descriptor_count;
+      bool mid_frame;
+      struct retrolab_exec_result result;
+   } debug;
+
    char *system_dir;
    char *save_dir;
    char *message;
    int log_level;
 } host = { .pixel_format = RETRO_PIXEL_FORMAT_0RGB1555, .log_level = RETRO_LOG_WARN };
+
+static void keep_memory_map(const struct retro_memory_map *map);
+static void debug_attach(void);
+static void debug_forget_game(void);
 
 static char *copy_string(const char *text)
 {
@@ -980,12 +1001,22 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          host.disc.extended = true;
          return ANSWERED(command);
 
+      /* The memory a debugger shows, and the door to the core's own
+       * extensions (libretrolab.h). */
+      case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+         keep_memory_map((const struct retro_memory_map *)data);
+         return ANSWERED(command);
+      case RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK:
+         host.debug.get_proc_address = data
+               ? ((const struct retro_get_proc_address_interface *)data)->get_proc_address
+               : NULL;
+         return ANSWERED(command);
+
       /* Descriptions the host has no use for yet: accepted, so the core goes
        * on as it would under any frontend. */
       case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
       case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
       case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
-      case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
       case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
       case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
       case RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS:
@@ -1018,7 +1049,6 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK:
       case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
-      case RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK:
       case RETRO_ENVIRONMENT_GET_THROTTLE_STATE:
       case RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE:
       /* A picture area of the frontend's for the core to draw straight into:
@@ -1242,6 +1272,7 @@ static void forget_game(void)
    host.key_event_count = 0;
    host.mouse_next.dx = host.mouse_next.dy = 0;
    host.mouse_next.vertical = host.mouse_next.horizontal = 0;
+   debug_forget_game();
 }
 
 static bool needs_file(const char *extension)
@@ -1320,6 +1351,7 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
    host.audio_overflowed = 0;
    host.frame_fresh = false;
    host.game_loaded = true;
+   debug_attach();
    return 1;
 }
 
@@ -1342,16 +1374,22 @@ RL_API void rl_deinit(void)
       return;
    retro_deinit();
    host.initialized = false;
-   /* The core's disc functions go with it, and its keyboard callback. */
+   /* The core's disc functions go with it, its keyboard callback, and its
+    * door to its extensions. */
    replace_string(&host.disc.initial_path, NULL);
    memset(&host.disc, 0, sizeof(host.disc));
    host.keyboard_event = NULL;
+   host.debug.get_proc_address = NULL;
 }
 
 RL_API void rl_reset(void)
 {
-   if (host.game_loaded)
-      retro_reset();
+   if (!host.game_loaded)
+      return;
+   retro_reset();
+   /* A frame stopped in the middle does not survive the reset: the next
+    * frame starts from the reset machine. */
+   host.debug.mid_frame = false;
 }
 
 RL_API void *rl_alloc(size_t size)
@@ -1392,10 +1430,10 @@ static void deliver_key_events(void)
    }
 }
 
-static void run_one(bool presenting, enum retro_execution_phase phase)
+/* What starts a frame: the input set for it is latched, and the picture and
+ * the sound of the frame before are let go. */
+static void begin_frame(bool presenting, enum retro_execution_phase phase)
 {
-   if (!host.game_loaded)
-      return;
 #ifdef RL_GPU
    if (host.gpu.restored)
       gpu_rebuild();
@@ -1411,6 +1449,31 @@ static void run_one(bool presenting, enum retro_execution_phase phase)
    host.phase = phase;
    host.audio_frames = 0;
    host.frame_fresh = false;
+}
+
+/* A frame a debugger stopped in the middle is finished by the core's own
+ * run, never by retro_run, which starts a frame. Its input was latched when
+ * it began. */
+static void finish_stopped_frame(void)
+{
+   struct retrolab_exec_result result;
+   memset(&result, 0, sizeof(result));
+   host.debug.mid_frame = false;
+   if (!host.debug.exec->run(RETROLAB_EXEC_FINISH_FRAME, 0, 0, &result)
+         || result.reason != RETROLAB_EXEC_FRAME_END)
+      fprintf(stderr, "[host] the core did not finish a frame stopped in the middle\n");
+   host.frame_count++;
+}
+
+static void run_one(bool presenting, enum retro_execution_phase phase)
+{
+   if (!host.game_loaded)
+      return;
+   if (host.debug.mid_frame && host.debug.exec) {
+      finish_stopped_frame();
+      return;
+   }
+   begin_frame(presenting, phase);
    retro_run();
    host.frame_count++;
 }
@@ -1677,9 +1740,17 @@ RL_API size_t rl_state_size(void)
    return host.game_loaded ? retro_serialize_size() : 0;
 }
 
+/* With a frame stopped in the middle, a state is taken or loaded only when
+ * the core says it can be. */
+static bool state_allowed(void)
+{
+   return !host.debug.mid_frame
+         || (host.debug.exec && (host.debug.exec->flags & RETROLAB_EXEC_STATE_MID_FRAME));
+}
+
 RL_API int rl_state_save(void *buffer, size_t size)
 {
-   if (!host.game_loaded || !buffer)
+   if (!host.game_loaded || !buffer || !state_allowed())
       return 0;
    /* Cleared first: a core may report more room than a state fills, and what
     * it leaves untouched would otherwise be whatever the buffer held before,
@@ -1688,9 +1759,14 @@ RL_API int rl_state_save(void *buffer, size_t size)
    return retro_serialize(buffer, size) ? 1 : 0;
 }
 
+/* A state loaded puts the machine where the state was taken, and the next
+ * frame starts there: a frame stopped in the middle is not resumed. */
 RL_API int rl_state_load(const void *buffer, size_t size)
 {
-   return host.game_loaded && retro_unserialize(buffer, size) ? 1 : 0;
+   if (!host.game_loaded || !state_allowed() || !retro_unserialize(buffer, size))
+      return 0;
+   host.debug.mid_frame = false;
+   return 1;
 }
 
 RL_API int rl_state_hash(uint32_t *halves)
@@ -1701,7 +1777,7 @@ RL_API int rl_state_hash(uint32_t *halves)
    uint64_t hash = 0xcbf29ce484222325ull;
    size_t size = host.game_loaded ? retro_serialize_size() : 0;
    size_t i;
-   if (!size || !halves)
+   if (!size || !halves || !state_allowed())
       return 0;
    if (size > host.hash_capacity)
    {
@@ -1742,6 +1818,588 @@ RL_API void rl_set_savestate_context(int context)
 RL_API void rl_set_fast_savestates(int enabled)
 {
    host.fast_savestates = enabled != 0;
+}
+
+/* ---- the debugger ------------------------------------------------------- */
+
+/* The memory a debugger shows is answered here, from the memory map the core
+ * declared (RETRO_ENVIRONMENT_SET_MEMORY_MAPS), or, when it declared none,
+ * from the blocks retro_get_memory_data gives. The processors, running in
+ * pieces of a frame and breakpoints come from the core, through the
+ * retrolab.debug families of libretrolab.h, when it offers them. */
+
+static void forget_memory_map(void)
+{
+   unsigned i;
+   for (i = 0; i < host.debug.descriptor_count; i++)
+      free(host.debug.addrspaces[i]);
+   free(host.debug.addrspaces);
+   free(host.debug.descriptors);
+   host.debug.addrspaces = NULL;
+   host.debug.descriptors = NULL;
+   host.debug.descriptor_count = 0;
+}
+
+static void keep_memory_map(const struct retro_memory_map *map)
+{
+   unsigned i, count;
+   forget_memory_map();
+   if (!map || !map->descriptors || !map->num_descriptors)
+      return;
+   count = map->num_descriptors;
+   host.debug.descriptors = (struct retro_memory_descriptor *)calloc(count, sizeof(*host.debug.descriptors));
+   host.debug.addrspaces = (char **)calloc(count, sizeof(*host.debug.addrspaces));
+   if (!host.debug.descriptors || !host.debug.addrspaces) {
+      free(host.debug.descriptors);
+      free(host.debug.addrspaces);
+      host.debug.descriptors = NULL;
+      host.debug.addrspaces = NULL;
+      return;
+   }
+   for (i = 0; i < count; i++) {
+      host.debug.descriptors[i] = map->descriptors[i];
+      host.debug.addrspaces[i] = copy_string(map->descriptors[i].addrspace);
+      host.debug.descriptors[i].addrspace = host.debug.addrspaces[i];
+   }
+   host.debug.descriptor_count = count;
+}
+
+/* Whether a descriptor maps the address, as the libretro header defines it:
+ * through `select` when it has one, else by its start and length. */
+static bool descriptor_claims(const struct retro_memory_descriptor *d, uint64_t address)
+{
+   if (!d->ptr)
+      return false;
+   if (d->select)
+      return (address & d->select) == (d->start & d->select);
+   return address >= d->start && address - d->start < d->len;
+}
+
+/* The byte an address the descriptor claims maps to: the libretro header's
+ * own algorithm, the disconnected bits removed, then the highest bits cleared
+ * until the offset is inside the length. */
+static uint8_t *descriptor_byte(const struct retro_memory_descriptor *d, uint64_t address)
+{
+   size_t offset = (size_t)(address - d->start);
+   size_t mask = d->disconnect;
+   while (mask) {
+      size_t below = (mask - 1) & ~mask;
+      offset = (offset & below) | ((offset >> 1) & ~below);
+      mask = (mask & (mask - 1)) >> 1;
+   }
+   while (d->len && offset >= d->len) {
+      size_t top = offset;
+      while (top & (top - 1))
+         top &= top - 1;
+      offset &= ~top;
+   }
+   return (uint8_t *)d->ptr + d->offset + offset;
+}
+
+/* The addresses a descriptor claims from its start on: its length, or, for
+ * one bounded only by `select`, the run of addresses below the lowest bit
+ * `select` names. */
+static uint64_t descriptor_span(const struct retro_memory_descriptor *d)
+{
+   if (d->len)
+      return d->len;
+   if (d->select)
+      return (uint64_t)(d->select & (~d->select + 1));
+   return 0;
+}
+
+static const char *descriptor_name(const struct retro_memory_descriptor *d)
+{
+   if (d->addrspace && d->addrspace[0])
+      return d->addrspace;
+   if (d->flags & RETRO_MEMDESC_VIDEO_RAM)
+      return "VRAM";
+   if (d->flags & RETRO_MEMDESC_SAVE_RAM)
+      return "SRAM";
+   if (d->flags & RETRO_MEMDESC_SYSTEM_RAM)
+      return "RAM";
+   if (d->flags & RETRO_MEMDESC_CONST)
+      return "ROM";
+   return "MEM";
+}
+
+/* The blocks a core without a memory map gives, in the order of their ids. */
+static const struct {
+   unsigned id;
+   const char *name;
+   uint32_t flags;
+} fallback_blocks[] = {
+   { RETRO_MEMORY_SYSTEM_RAM, "RAM", RL_REGION_SYSTEM_RAM },
+   { RETRO_MEMORY_SAVE_RAM, "SRAM", RL_REGION_SAVE_RAM },
+   { RETRO_MEMORY_VIDEO_RAM, "VRAM", RL_REGION_VIDEO_RAM },
+   { RETRO_MEMORY_RTC, "RTC", 0 },
+};
+
+/* A region, as the debugger lists them: a descriptor of the map with memory
+ * behind it, or a block of retro_get_memory_data. */
+struct rl_region {
+   const char *name;
+   uint64_t start;
+   uint64_t length;
+   uint32_t flags;
+   const struct retro_memory_descriptor *descriptor; /* NULL for a block */
+   uint8_t *data;                                    /* a block's bytes */
+};
+
+static bool region_at(unsigned index, struct rl_region *region)
+{
+   unsigned i, seen = 0;
+   memset(region, 0, sizeof(*region));
+   if (!host.game_loaded)
+      return false;
+   if (host.debug.descriptor_count) {
+      for (i = 0; i < host.debug.descriptor_count; i++) {
+         const struct retro_memory_descriptor *d = &host.debug.descriptors[i];
+         if (!d->ptr || !descriptor_span(d))
+            continue;
+         if (seen++ != index)
+            continue;
+         region->name = descriptor_name(d);
+         region->start = d->start;
+         region->length = descriptor_span(d);
+         region->flags = RL_REGION_ADDRESSED;
+         if (!(d->flags & RETRO_MEMDESC_CONST))
+            region->flags |= RL_REGION_WRITABLE;
+         if (d->flags & RETRO_MEMDESC_SYSTEM_RAM)
+            region->flags |= RL_REGION_SYSTEM_RAM;
+         if (d->flags & RETRO_MEMDESC_SAVE_RAM)
+            region->flags |= RL_REGION_SAVE_RAM;
+         if (d->flags & RETRO_MEMDESC_VIDEO_RAM)
+            region->flags |= RL_REGION_VIDEO_RAM;
+         if (d->flags & RETRO_MEMDESC_BIGENDIAN)
+            region->flags |= RL_REGION_BIG_ENDIAN;
+         region->descriptor = d;
+         return true;
+      }
+      return false;
+   }
+   for (i = 0; i < sizeof(fallback_blocks) / sizeof(fallback_blocks[0]); i++) {
+      uint8_t *data = (uint8_t *)retro_get_memory_data(fallback_blocks[i].id);
+      size_t size = retro_get_memory_size(fallback_blocks[i].id);
+      if (!data || !size)
+         continue;
+      if (seen++ != index)
+         continue;
+      region->name = fallback_blocks[i].name;
+      region->length = size;
+      region->flags = RL_REGION_WRITABLE | fallback_blocks[i].flags;
+      region->data = data;
+      return true;
+   }
+   return false;
+}
+
+RL_API unsigned rl_debug_region_count(void)
+{
+   struct rl_region region;
+   unsigned count = 0;
+   while (region_at(count, &region))
+      count++;
+   return count;
+}
+
+RL_API const char *rl_debug_region_name(unsigned index)
+{
+   struct rl_region region;
+   return region_at(index, &region) ? region.name : NULL;
+}
+
+RL_API double rl_debug_region_start(unsigned index)
+{
+   struct rl_region region;
+   return region_at(index, &region) ? (double)region.start : 0;
+}
+
+RL_API double rl_debug_region_length(unsigned index)
+{
+   struct rl_region region;
+   return region_at(index, &region) ? (double)region.length : 0;
+}
+
+RL_API unsigned rl_debug_region_flags(unsigned index)
+{
+   struct rl_region region;
+   return region_at(index, &region) ? region.flags : 0;
+}
+
+/* Copies `length` bytes of a region from `offset`, or writes them. A byte
+ * past the region's end is not touched. Returns the bytes done. */
+static size_t region_access(unsigned index, double offset, uint8_t *bytes, size_t length, bool write)
+{
+   struct rl_region region;
+   uint64_t first;
+   size_t i;
+   if (!bytes || offset < 0 || !region_at(index, &region))
+      return 0;
+   if (write && !(region.flags & RL_REGION_WRITABLE))
+      return 0;
+   first = (uint64_t)offset;
+   if (first >= region.length)
+      return 0;
+   if (length > region.length - first)
+      length = (size_t)(region.length - first);
+   for (i = 0; i < length; i++) {
+      uint8_t *byte = region.descriptor
+            ? descriptor_byte(region.descriptor, region.start + first + i)
+            : region.data + first + i;
+      if (write)
+         *byte = bytes[i];
+      else
+         bytes[i] = *byte;
+   }
+   return length;
+}
+
+RL_API size_t rl_debug_region_read(unsigned index, double offset, void *buffer, size_t length)
+{
+   return region_access(index, offset, (uint8_t *)buffer, length, false);
+}
+
+RL_API size_t rl_debug_region_write(unsigned index, double offset, const void *buffer, size_t length)
+{
+   return region_access(index, offset, (uint8_t *)buffer, length, true);
+}
+
+/* Reads memory by the console's addresses, through the map: each byte from
+ * the first descriptor that claims it, as libretro orders them. A byte no
+ * descriptor maps reads as 0. Returns the bytes that were mapped. */
+RL_API size_t rl_debug_memory_read(double address, void *buffer, size_t length)
+{
+   uint8_t *bytes = (uint8_t *)buffer;
+   size_t i, mapped = 0;
+   unsigned d;
+   if (!bytes || address < 0 || !host.game_loaded)
+      return 0;
+   for (i = 0; i < length; i++) {
+      uint64_t at = (uint64_t)address + i;
+      bytes[i] = 0;
+      for (d = 0; d < host.debug.descriptor_count; d++) {
+         if (descriptor_claims(&host.debug.descriptors[d], at)) {
+            bytes[i] = *descriptor_byte(&host.debug.descriptors[d], at);
+            mapped++;
+            break;
+         }
+      }
+   }
+   return mapped;
+}
+
+/* Asks the core for an interface, and keeps it only when the table says the
+ * version asked for and is at least as large as that version's fields. A
+ * table that says otherwise is noted as refused. */
+static const void *ask_interface(const char *name, uint32_t version, size_t size, uint32_t family)
+{
+   retrolab_get_interface_t get;
+   const struct retrolab_interface_header *table;
+   if (!host.debug.get_proc_address)
+      return NULL;
+   get = (retrolab_get_interface_t)host.debug.get_proc_address(RETROLAB_GET_INTERFACE_SYMBOL);
+   if (!get)
+      return NULL;
+   table = (const struct retrolab_interface_header *)get(name, version);
+   if (!table)
+      return NULL;
+   if (table->version != version || table->size < size) {
+      host.debug.refused |= family;
+      return NULL;
+   }
+   return table;
+}
+
+static void debug_attach(void)
+{
+   host.debug.cpu = (const struct retrolab_debug_cpu_v1 *)ask_interface(
+         RETROLAB_DEBUG_CPU, 1, sizeof(struct retrolab_debug_cpu_v1), RL_DEBUG_CPU);
+   host.debug.exec = (const struct retrolab_debug_exec_v1 *)ask_interface(
+         RETROLAB_DEBUG_EXEC, 1, sizeof(struct retrolab_debug_exec_v1), RL_DEBUG_EXEC);
+   host.debug.breaks = (const struct retrolab_debug_break_v1 *)ask_interface(
+         RETROLAB_DEBUG_BREAK, 1, sizeof(struct retrolab_debug_break_v1), RL_DEBUG_BREAK);
+}
+
+/* What goes with the game: the interfaces (asked again for the next one), a
+ * frame stopped in the middle, the map. */
+static void debug_forget_game(void)
+{
+   host.debug.cpu = NULL;
+   host.debug.exec = NULL;
+   host.debug.breaks = NULL;
+   host.debug.refused = 0;
+   host.debug.mid_frame = false;
+   memset(&host.debug.result, 0, sizeof(host.debug.result));
+   forget_memory_map();
+}
+
+RL_API unsigned rl_debug_families(void)
+{
+   unsigned families = 0;
+   if (rl_debug_region_count())
+      families |= RL_DEBUG_MEMORY;
+   if (host.debug.cpu)
+      families |= RL_DEBUG_CPU;
+   if (host.debug.exec)
+      families |= RL_DEBUG_EXEC;
+   if (host.debug.breaks)
+      families |= RL_DEBUG_BREAK;
+   return families;
+}
+
+RL_API unsigned rl_debug_refused(void)
+{
+   return host.debug.refused;
+}
+
+/* -- retrolab.debug.cpu -- */
+
+static bool cpu_info_of(unsigned cpu, struct retrolab_cpu_info *info)
+{
+   memset(info, 0, sizeof(*info));
+   return host.debug.cpu && host.debug.cpu->cpu_info(cpu, info);
+}
+
+static bool register_info_of(unsigned cpu, unsigned reg, struct retrolab_register_info *info)
+{
+   memset(info, 0, sizeof(*info));
+   return host.debug.cpu && host.debug.cpu->register_info(cpu, reg, info);
+}
+
+static bool field_info_of(unsigned cpu, unsigned reg, unsigned field, struct retrolab_register_field *info)
+{
+   memset(info, 0, sizeof(*info));
+   return host.debug.cpu && host.debug.cpu->field_info(cpu, reg, field, info);
+}
+
+RL_API unsigned rl_debug_cpu_count(void)
+{
+   return host.debug.cpu ? host.debug.cpu->cpu_count() : 0;
+}
+
+RL_API const char *rl_debug_cpu_name(unsigned cpu)
+{
+   struct retrolab_cpu_info info;
+   return cpu_info_of(cpu, &info) ? info.name : NULL;
+}
+
+RL_API const char *rl_debug_cpu_architecture(unsigned cpu)
+{
+   struct retrolab_cpu_info info;
+   return cpu_info_of(cpu, &info) ? info.architecture : NULL;
+}
+
+RL_API unsigned rl_debug_cpu_address_bits(unsigned cpu)
+{
+   struct retrolab_cpu_info info;
+   return cpu_info_of(cpu, &info) ? info.address_bits : 0;
+}
+
+RL_API unsigned rl_debug_cpu_flags(unsigned cpu)
+{
+   struct retrolab_cpu_info info;
+   return cpu_info_of(cpu, &info) ? info.flags : 0;
+}
+
+RL_API unsigned rl_debug_register_count(unsigned cpu)
+{
+   return host.debug.cpu ? host.debug.cpu->register_count(cpu) : 0;
+}
+
+RL_API const char *rl_debug_register_name(unsigned cpu, unsigned reg)
+{
+   struct retrolab_register_info info;
+   return register_info_of(cpu, reg, &info) ? info.name : NULL;
+}
+
+RL_API const char *rl_debug_register_group(unsigned cpu, unsigned reg)
+{
+   struct retrolab_register_info info;
+   return register_info_of(cpu, reg, &info) ? info.group : NULL;
+}
+
+RL_API unsigned rl_debug_register_bits(unsigned cpu, unsigned reg)
+{
+   struct retrolab_register_info info;
+   return register_info_of(cpu, reg, &info) ? info.bits : 0;
+}
+
+RL_API unsigned rl_debug_register_flags(unsigned cpu, unsigned reg)
+{
+   struct retrolab_register_info info;
+   return register_info_of(cpu, reg, &info) ? info.flags : 0;
+}
+
+RL_API unsigned rl_debug_field_count(unsigned cpu, unsigned reg)
+{
+   return host.debug.cpu ? host.debug.cpu->field_count(cpu, reg) : 0;
+}
+
+RL_API const char *rl_debug_field_name(unsigned cpu, unsigned reg, unsigned field)
+{
+   struct retrolab_register_field info;
+   return field_info_of(cpu, reg, field, &info) ? info.name : NULL;
+}
+
+RL_API unsigned rl_debug_field_low_bit(unsigned cpu, unsigned reg, unsigned field)
+{
+   struct retrolab_register_field info;
+   return field_info_of(cpu, reg, field, &info) ? info.low_bit : 0;
+}
+
+RL_API unsigned rl_debug_field_bits(unsigned cpu, unsigned reg, unsigned field)
+{
+   struct retrolab_register_field info;
+   return field_info_of(cpu, reg, field, &info) ? info.bits : 0;
+}
+
+/* A register's value in two 32-bit halves, low first: JavaScript takes them
+ * without 64-bit integers. Returns 1 when the register holds a value now. */
+RL_API int rl_debug_register_read(unsigned cpu, unsigned reg, uint32_t *halves)
+{
+   uint64_t value = 0;
+   if (!halves || !host.debug.cpu || !host.debug.cpu->register_read(cpu, reg, &value))
+      return 0;
+   halves[0] = (uint32_t)value;
+   halves[1] = (uint32_t)(value >> 32);
+   return 1;
+}
+
+RL_API int rl_debug_register_write(unsigned cpu, unsigned reg, uint32_t low, uint32_t high)
+{
+   uint64_t value = ((uint64_t)high << 32) | low;
+   return host.debug.cpu && host.debug.cpu->register_write(cpu, reg, value) ? 1 : 0;
+}
+
+/* The address of the processor's next instruction, or -1. */
+RL_API double rl_debug_next_instruction(unsigned cpu)
+{
+   uint64_t address = 0;
+   if (!host.debug.cpu || !host.debug.cpu->next_instruction(cpu, &address))
+      return -1;
+   return (double)address;
+}
+
+RL_API size_t rl_debug_bus_read(unsigned cpu, double address, void *buffer, size_t length)
+{
+   if (!host.debug.cpu || !buffer || address < 0)
+      return 0;
+   return host.debug.cpu->bus_read(cpu, (uint64_t)address, buffer, length);
+}
+
+RL_API size_t rl_debug_bus_write(unsigned cpu, double address, const void *buffer, size_t length)
+{
+   if (!host.debug.cpu || !buffer || address < 0)
+      return 0;
+   return host.debug.cpu->bus_write(cpu, (uint64_t)address, buffer, length);
+}
+
+/* -- retrolab.debug.exec -- */
+
+RL_API unsigned rl_debug_exec_flags(void)
+{
+   return host.debug.exec ? host.debug.exec->flags : 0;
+}
+
+/* 1 while a frame is stopped in the middle. */
+RL_API int rl_debug_mid_frame(void)
+{
+   return host.debug.mid_frame ? 1 : 0;
+}
+
+/* Runs as `mode` asks (RETROLAB_EXEC_RUN, _STEP or _FINISH_FRAME), and
+ * returns why it stopped (RETROLAB_EXEC_FRAME_END ...), or 0 when the core
+ * runs in pieces of no size but a frame. From a frame's boundary it starts a
+ * frame as rl_run_frame does: the input set for the next frame is latched,
+ * and the picture and the sound of the frame are the new ones when it ends.
+ * The details of the stop are read with rl_debug_result_*. */
+RL_API int rl_debug_run(int mode, unsigned cpu, double budget)
+{
+   struct retrolab_exec_result result;
+   if (!host.game_loaded || !host.debug.exec)
+      return 0;
+   if (!host.debug.mid_frame)
+      begin_frame(true, RETRO_EXECUTION_PHASE_RETAINED);
+   memset(&result, 0, sizeof(result));
+   if (!host.debug.exec->run((uint32_t)mode, cpu, budget > 0 ? (uint64_t)budget : 0, &result)) {
+      memset(&host.debug.result, 0, sizeof(host.debug.result));
+      host.debug.result.reason = RETROLAB_EXEC_ERROR;
+      return RETROLAB_EXEC_ERROR;
+   }
+   host.debug.result = result;
+   if (result.reason == RETROLAB_EXEC_FRAME_END) {
+      host.debug.mid_frame = false;
+      host.frame_count++;
+   } else if (result.reason != RETROLAB_EXEC_ERROR) {
+      host.debug.mid_frame = true;
+   }
+   return (int)result.reason;
+}
+
+RL_API unsigned rl_debug_result_cpu(void)
+{
+   return host.debug.result.cpu;
+}
+
+RL_API double rl_debug_result_address(void)
+{
+   return (double)host.debug.result.address;
+}
+
+RL_API double rl_debug_result_executed(void)
+{
+   return (double)host.debug.result.executed;
+}
+
+RL_API unsigned rl_debug_result_breakpoint(void)
+{
+   return host.debug.result.breakpoint;
+}
+
+RL_API unsigned rl_debug_result_access(void)
+{
+   return host.debug.result.access;
+}
+
+RL_API double rl_debug_result_accessed(void)
+{
+   return (double)host.debug.result.accessed;
+}
+
+/* -- retrolab.debug.break -- */
+
+RL_API unsigned rl_debug_break_kinds(unsigned cpu)
+{
+   return host.debug.breaks ? host.debug.breaks->kinds(cpu) : 0;
+}
+
+/* Replaces the list of breakpoints. Each takes six 32-bit words: the
+ * processor, the kinds (RETROLAB_BREAK_), the first address in two halves,
+ * low first, and the last address the same way. Returns 1 when the core took
+ * the list; with 0 it keeps the one it had. */
+RL_API int rl_debug_set_breakpoints(const uint32_t *words, unsigned count)
+{
+   struct retrolab_breakpoint *list = NULL;
+   unsigned i;
+   bool taken;
+   if (!host.debug.breaks || (count && !words))
+      return 0;
+   if (count) {
+      list = (struct retrolab_breakpoint *)calloc(count, sizeof(*list));
+      if (!list)
+         return 0;
+   }
+   for (i = 0; i < count; i++) {
+      const uint32_t *w = words + (size_t)i * 6;
+      list[i].cpu = w[0];
+      list[i].kinds = w[1];
+      list[i].first = ((uint64_t)w[3] << 32) | w[2];
+      list[i].last = ((uint64_t)w[5] << 32) | w[4];
+   }
+   taken = host.debug.breaks->set(list, count);
+   free(list);
+   return taken ? 1 : 0;
 }
 
 /* ---- options ------------------------------------------------------------ */

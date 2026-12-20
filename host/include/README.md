@@ -1,4 +1,10 @@
-# Vendored headers
+# Headers
+
+`libretrolab.h` is this repository's: the extensions a core may offer
+(`spec/debug.md`). A core that offers them carries a copy, as it carries
+`libretro.h`.
+
+## Vendored
 
 `libretro.h` is the libretro API header, copied unchanged from the RetroArch
 repository at commit `580245236` of 13 December 2026

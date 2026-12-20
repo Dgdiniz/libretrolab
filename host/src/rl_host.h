@@ -290,6 +290,107 @@ int rl_disc_can_start_on(void);
  * The path is copied. */
 int rl_disc_set_initial(unsigned index, const char *path);
 
+/* ---- the debugger ------------------------------------------------------
+ *
+ * Memory is answered here, from the memory map the core declared or, with
+ * none, from the blocks retro_get_memory_data gives. The processors, running
+ * in pieces of a frame and breakpoints come from the core, through the
+ * retrolab.debug families of libretrolab.h, when it offers them for the
+ * loaded game. spec/debug.md says what each promises.
+ *
+ * Addresses and lengths that may pass 32 bits are doubles: exact to 2^53. */
+
+/* The families a loaded game has (rl_debug_families). */
+#define RL_DEBUG_MEMORY (1u << 0) /* memory regions, from the map or the blocks */
+#define RL_DEBUG_CPU    (1u << 1) /* retrolab.debug.cpu */
+#define RL_DEBUG_EXEC   (1u << 2) /* retrolab.debug.exec */
+#define RL_DEBUG_BREAK  (1u << 3) /* retrolab.debug.break */
+
+unsigned rl_debug_families(void);
+/* The families the core offered with a table of another size or version
+ * than it was asked for: not used, and a conformance failure. */
+unsigned rl_debug_refused(void);
+
+/* A region's facts (rl_debug_region_flags). */
+#define RL_REGION_WRITABLE   (1u << 0)
+#define RL_REGION_SYSTEM_RAM (1u << 1)
+#define RL_REGION_SAVE_RAM   (1u << 2)
+#define RL_REGION_VIDEO_RAM  (1u << 3)
+#define RL_REGION_ADDRESSED  (1u << 4) /* its start is an address of the console */
+#define RL_REGION_BIG_ENDIAN (1u << 5)
+
+/* The regions: each descriptor of the map that has memory behind it, in the
+ * core's order, or the blocks of retro_get_memory_data (RAM, SRAM, VRAM,
+ * RTC) of a core that declared no map. Their names are the map's address
+ * spaces, or the kind of memory when it names none. */
+unsigned rl_debug_region_count(void);
+const char *rl_debug_region_name(unsigned index);
+double rl_debug_region_start(unsigned index);
+double rl_debug_region_length(unsigned index);
+unsigned rl_debug_region_flags(unsigned index);
+/* A region's bytes from `offset`, read or written; neither passes its end.
+ * Return the bytes done. A write to a region that is not writable does
+ * nothing. */
+size_t rl_debug_region_read(unsigned index, double offset, void *buffer, size_t length);
+size_t rl_debug_region_write(unsigned index, double offset, const void *buffer, size_t length);
+/* Memory by the console's addresses, through the map: each byte from the
+ * first descriptor that maps it; a byte none maps reads as 0. Returns the
+ * bytes that were mapped. Not the processor's bus: no register of the
+ * hardware is there, and a bank the map does not describe is not either. */
+size_t rl_debug_memory_read(double address, void *buffer, size_t length);
+
+/* retrolab.debug.cpu. Strings are the core's, valid while the game is
+ * loaded; flags are the RETROLAB_CPU_ and RETROLAB_REGISTER_ ones. */
+unsigned rl_debug_cpu_count(void);
+const char *rl_debug_cpu_name(unsigned cpu);
+const char *rl_debug_cpu_architecture(unsigned cpu);
+unsigned rl_debug_cpu_address_bits(unsigned cpu);
+unsigned rl_debug_cpu_flags(unsigned cpu);
+unsigned rl_debug_register_count(unsigned cpu);
+const char *rl_debug_register_name(unsigned cpu, unsigned reg);
+const char *rl_debug_register_group(unsigned cpu, unsigned reg);
+unsigned rl_debug_register_bits(unsigned cpu, unsigned reg);
+unsigned rl_debug_register_flags(unsigned cpu, unsigned reg);
+unsigned rl_debug_field_count(unsigned cpu, unsigned reg);
+const char *rl_debug_field_name(unsigned cpu, unsigned reg, unsigned field);
+unsigned rl_debug_field_low_bit(unsigned cpu, unsigned reg, unsigned field);
+unsigned rl_debug_field_bits(unsigned cpu, unsigned reg, unsigned field);
+/* A register's value in two 32-bit halves, low first. Returns 1 when the
+ * register holds a value now. */
+int rl_debug_register_read(unsigned cpu, unsigned reg, uint32_t *halves);
+int rl_debug_register_write(unsigned cpu, unsigned reg, uint32_t low, uint32_t high);
+/* The address of the processor's next instruction, or -1. */
+double rl_debug_next_instruction(unsigned cpu);
+/* Memory as the processor's bus maps it, with no effect a program's access
+ * has. Return the bytes done. */
+size_t rl_debug_bus_read(unsigned cpu, double address, void *buffer, size_t length);
+size_t rl_debug_bus_write(unsigned cpu, double address, const void *buffer, size_t length);
+
+/* retrolab.debug.exec. rl_debug_run runs as `mode` asks (RETROLAB_EXEC_RUN,
+ * _STEP, _FINISH_FRAME), at most `budget` instructions (0: no limit but the
+ * frame's end), and returns why it stopped (RETROLAB_EXEC_FRAME_END ...), or
+ * 0 when the core offers no such running. From a frame's boundary it starts
+ * a frame as rl_run_frame does. While a frame is stopped in the middle,
+ * rl_run_frame and its kin finish it through the core's run before anything
+ * else, and a state is taken or loaded only when rl_debug_exec_flags says
+ * RETROLAB_EXEC_STATE_MID_FRAME; a state loaded ends the stop. */
+unsigned rl_debug_exec_flags(void);
+int rl_debug_run(int mode, unsigned cpu, double budget);
+int rl_debug_mid_frame(void);
+unsigned rl_debug_result_cpu(void);
+double rl_debug_result_address(void);
+double rl_debug_result_executed(void);
+unsigned rl_debug_result_breakpoint(void);
+unsigned rl_debug_result_access(void);
+double rl_debug_result_accessed(void);
+
+/* retrolab.debug.break. The list is six 32-bit words a breakpoint: the
+ * processor, the kinds (RETROLAB_BREAK_), the first address in two halves,
+ * low first, and the last address the same way. Returns 1 when the core
+ * took the list; with 0 it keeps the one it had. */
+unsigned rl_debug_break_kinds(unsigned cpu);
+int rl_debug_set_breakpoints(const uint32_t *words, unsigned count);
+
 /* ---- what the core asked of the host ----------------------------------- */
 
 unsigned rl_env_count(void);

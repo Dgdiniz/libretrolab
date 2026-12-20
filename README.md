@@ -45,6 +45,19 @@ which refuses a write-only map that a driver accepts.
 `host/include/libretro.h` is the libretro header, unchanged; its README says
 which commit.
 
+## The debugger
+
+`host/include/libretrolab.h` declares optional extensions a core offers
+through libretro's door for them (`RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK`):
+for now the debugging families `retrolab.debug.cpu` (processors, registers,
+memory as each processor's bus maps it), `retrolab.debug.exec` (running in
+pieces smaller than a frame, and why it stopped) and `retrolab.debug.break`
+(breakpoints, as one list). The host answers the memory a debugger shows from
+the memory map the core declared, and hands the families to the embedding
+program as plain functions (`rl_debug_*` in `host/src/rl_host.h`).
+`spec/debug.md` says what each promises; the families are drafts until each
+has an implementation and two consumers.
+
 ## The tests
 
 - `tests/probe/` is a libretro core with no console in it: it asks the
@@ -58,6 +71,11 @@ which commit.
   for netplay: one instance plays a match straight through, another plays
   it the way rollback does, and the two must reach the same state and give
   the same pictures and samples.
+- `tests/debug-host.test.mjs` checks the host's debugger against the probe,
+  which declares a memory map and offers the debugging families for a
+  processor of its own.
+- `tests/debug-core.test.mjs` is what a core that offers the debugging
+  families has to pass, with any game.
 - `tests/fingerprint.mjs` takes a core's fingerprint with a game: the
   machine state and the picture at fixed frames of a scripted match, from a
   fixed clock. `tests/fingerprint-core.mjs` holds the script and uses
@@ -68,7 +86,7 @@ which commit.
 With the Emscripten tools on the path:
 
     tests/probe/build.sh /tmp/probe.mjs
-    RL_PROBE=/tmp/probe.mjs node --test tests/probe.test.mjs
+    RL_PROBE=/tmp/probe.mjs node --test tests/probe.test.mjs tests/debug-host.test.mjs
     RL_MODULE=/tmp/probe.mjs RL_GAME=README.md node --test tests/hosted-core.test.mjs
 
 The probe needs no game of anyone's: any file serves as one.
@@ -76,4 +94,5 @@ The probe needs no game of anyone's: any file serves as one.
 ## Licence
 
 MIT (`LICENSE`). `host/include/libretro.h` is the libretro API header, under
-the MIT licence statement it carries at its top.
+the MIT licence statement it carries at its top; `host/include/libretrolab.h`
+is this repository's.

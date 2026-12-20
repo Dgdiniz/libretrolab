@@ -20,6 +20,15 @@
  * the mouse and the analog sticks each frame, and takes key events through a
  * keyboard callback, without letting them move its machine.
  *
+ * For a debugger it declares a memory map (64 bytes of RAM at 0x2000 and
+ * mirrored over 0x4000-0x7fff, 16 bytes of ROM at 0, and a hole), and offers
+ * the retrolab.debug families of libretrolab.h for a processor of its own: a
+ * frame is 16 instructions, at 0x100, 0x102 ... 0x11e, each adding its number
+ * plus one to an accumulator; the last one does the frame's work. retro_run
+ * runs the 16 at once. A game whose fifth byte is 'L' offers its breakpoint
+ * table with another version than the one asked for, as a core that lies
+ * about it would.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <stdbool.h>
@@ -27,6 +36,7 @@
 #include <string.h>
 
 #include "libretro.h"
+#include "libretrolab.h"
 
 /* What libretro-common's retro_timers.h declares on Emscripten. */
 void retro_sleep(unsigned msec);
@@ -150,6 +160,34 @@ static bool RETRO_CALLCONV disc_set_initial(unsigned index, const char *path)
 }
 static bool RETRO_CALLCONV disc_path(unsigned index, char *path, size_t length) { return false; }
 static bool RETRO_CALLCONV disc_label(unsigned index, char *label, size_t length) { return false; }
+/* The debugger's view. */
+#define PROBE_STEPS 16
+#define PROBE_CODE 0x100
+#define PROBE_RAM 0x2000
+#define PROBE_MAX_BREAKPOINTS 32
+
+static uint8_t probe_ram[64];
+static const uint8_t probe_rom[16] = { 'P', 'R', 'O', 'B', 'E', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+static struct retro_memory_descriptor probe_map[] = {
+   { RETRO_MEMDESC_SYSTEM_RAM, probe_ram, 0, PROBE_RAM, 0, 0, sizeof(probe_ram), "WRAM" },
+   { RETRO_MEMDESC_CONST, (void *)probe_rom, 0, 0, 0, 0, sizeof(probe_rom), NULL },
+   { 0, NULL, 0, 0x1000, 0, 0, 0x100, NULL },
+   /* 0x4000-0x7fff: the bits 8 to 13 are not wired, and the rest folds
+    * into the 64 bytes. */
+   { RETRO_MEMDESC_SYSTEM_RAM, probe_ram, 0, 0x4000, 0xffffc000u, 0x3f00, sizeof(probe_ram), "MIR" },
+};
+
+static struct {
+   unsigned step;       /* the next instruction's number within the frame */
+   bool mid_frame;
+   bool at_breakpoint;  /* the call before stopped at the next instruction */
+   uint32_t acc;
+   uint8_t flags;       /* bit 0: acc is zero; bit 1: the last add carried */
+   struct retrolab_breakpoint breakpoints[PROBE_MAX_BREAKPOINTS];
+   uint32_t breakpoint_count;
+   bool lies;
+} cpu;
+
 static uint32_t picture[WIDTH * HEIGHT];
 static int16_t samples[SAMPLES_PER_FRAME * 2];
 static uint32_t seed;
@@ -167,14 +205,263 @@ static void start_machine(void)
    machine.clock_frames = 0;
 }
 
+static void frame_begin(void);
+static bool step_one(void);
+
+/* -- retrolab.debug.cpu -- */
+
+static const struct retrolab_register_info probe_registers[] = {
+   { "pc", "general", 16, RETROLAB_REGISTER_PC | RETROLAB_REGISTER_READ_ONLY },
+   { "acc", "general", 32, 0 },
+   { "flags", "status", 8, RETROLAB_REGISTER_FLAGS },
+   /* Holds no value, as a register that exists only in some modes. */
+   { "shadow", "saved", 32, RETROLAB_REGISTER_READ_ONLY },
+};
+
+static const struct retrolab_register_field probe_flags[] = {
+   { "Z", 0, 1 },
+   { "C", 1, 1 },
+};
+
+static uint32_t next_address(void)
+{
+   return PROBE_CODE + 2u * cpu.step;
+}
+
+static uint32_t RETRO_CALLCONV dbg_cpu_count(void) { return 1; }
+
+static bool RETRO_CALLCONV dbg_cpu_info(uint32_t n, struct retrolab_cpu_info *info)
+{
+   if (n != 0)
+      return false;
+   info->name = "Probe";
+   info->architecture = "probe";
+   info->address_bits = 16;
+   info->flags = RETROLAB_CPU_STEPPABLE;
+   return true;
+}
+
+static uint32_t RETRO_CALLCONV dbg_register_count(uint32_t n)
+{
+   return n == 0 ? (uint32_t)(sizeof(probe_registers) / sizeof(probe_registers[0])) : 0;
+}
+
+static bool RETRO_CALLCONV dbg_register_info(uint32_t n, uint32_t reg, struct retrolab_register_info *info)
+{
+   if (reg >= dbg_register_count(n))
+      return false;
+   *info = probe_registers[reg];
+   return true;
+}
+
+static uint32_t RETRO_CALLCONV dbg_field_count(uint32_t n, uint32_t reg)
+{
+   return n == 0 && reg == 2 ? (uint32_t)(sizeof(probe_flags) / sizeof(probe_flags[0])) : 0;
+}
+
+static bool RETRO_CALLCONV dbg_field_info(uint32_t n, uint32_t reg, uint32_t field,
+      struct retrolab_register_field *info)
+{
+   if (field >= dbg_field_count(n, reg))
+      return false;
+   *info = probe_flags[field];
+   return true;
+}
+
+static bool RETRO_CALLCONV dbg_register_read(uint32_t n, uint32_t reg, uint64_t *value)
+{
+   if (n != 0)
+      return false;
+   switch (reg) {
+      case 0: *value = next_address(); return true;
+      case 1: *value = cpu.acc; return true;
+      case 2: *value = cpu.flags; return true;
+      default: return false;
+   }
+}
+
+static bool RETRO_CALLCONV dbg_register_write(uint32_t n, uint32_t reg, uint64_t value)
+{
+   if (n != 0)
+      return false;
+   switch (reg) {
+      case 1: cpu.acc = (uint32_t)value; return true;
+      case 2: cpu.flags = (uint8_t)(value & 3); return true;
+      default: return false;
+   }
+}
+
+static bool RETRO_CALLCONV dbg_next_instruction(uint32_t n, uint64_t *address)
+{
+   if (n != 0)
+      return false;
+   *address = next_address();
+   return true;
+}
+
+/* The bus: the ROM at 0, the RAM at 0x2000, nothing else; 16 bits wide. */
+static size_t RETRO_CALLCONV dbg_bus_read(uint32_t n, uint64_t address, void *buffer, size_t length)
+{
+   uint8_t *bytes = (uint8_t *)buffer;
+   size_t i;
+   if (n != 0)
+      return 0;
+   for (i = 0; i < length && address + i <= 0xffff; i++) {
+      uint64_t at = address + i;
+      bytes[i] = at < sizeof(probe_rom) ? probe_rom[at]
+            : at >= PROBE_RAM && at < PROBE_RAM + sizeof(probe_ram) ? probe_ram[at - PROBE_RAM] : 0;
+   }
+   return i;
+}
+
+static size_t RETRO_CALLCONV dbg_bus_write(uint32_t n, uint64_t address, const void *buffer, size_t length)
+{
+   const uint8_t *bytes = (const uint8_t *)buffer;
+   size_t i, done = 0;
+   if (n != 0)
+      return 0;
+   for (i = 0; i < length; i++) {
+      uint64_t at = address + i;
+      if (at >= PROBE_RAM && at < PROBE_RAM + sizeof(probe_ram)) {
+         probe_ram[at - PROBE_RAM] = bytes[i];
+         done++;
+      }
+   }
+   return done;
+}
+
+/* -- retrolab.debug.break -- */
+
+static uint32_t RETRO_CALLCONV dbg_break_kinds(uint32_t n)
+{
+   return n == 0 ? RETROLAB_BREAK_EXECUTE : 0;
+}
+
+static bool RETRO_CALLCONV dbg_break_set(const struct retrolab_breakpoint *list, uint32_t count)
+{
+   uint32_t i;
+   if (count > PROBE_MAX_BREAKPOINTS || (count && !list))
+      return false;
+   for (i = 0; i < count; i++)
+      if (list[i].cpu != 0 || list[i].kinds != RETROLAB_BREAK_EXECUTE || list[i].last < list[i].first)
+         return false;
+   if (count)
+      memcpy(cpu.breakpoints, list, count * sizeof(*list));
+   cpu.breakpoint_count = count;
+   return true;
+}
+
+static bool breakpoint_at(uint64_t address, uint32_t *index)
+{
+   uint32_t i;
+   for (i = 0; i < cpu.breakpoint_count; i++) {
+      if (address >= cpu.breakpoints[i].first && address <= cpu.breakpoints[i].last) {
+         *index = i;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* -- retrolab.debug.exec -- */
+
+static bool RETRO_CALLCONV dbg_run(uint32_t mode, uint32_t n, uint64_t budget,
+      struct retrolab_exec_result *result)
+{
+   uint64_t executed = 0;
+   bool first = true;
+   memset(result, 0, sizeof(*result));
+   if (n != 0 || mode < RETROLAB_EXEC_RUN || mode > RETROLAB_EXEC_FINISH_FRAME)
+      return false;
+   if (!cpu.mid_frame) {
+      frame_begin();
+      cpu.mid_frame = true;
+   }
+   for (;;) {
+      uint32_t index;
+      if (mode == RETROLAB_EXEC_RUN && !(first && cpu.at_breakpoint)
+            && breakpoint_at(next_address(), &index)) {
+         result->reason = RETROLAB_EXEC_BREAK;
+         result->breakpoint = index;
+         result->access = RETROLAB_BREAK_EXECUTE;
+         result->accessed = next_address();
+         cpu.at_breakpoint = true;
+         break;
+      }
+      if (budget && executed == budget) {
+         result->reason = RETROLAB_EXEC_BUDGET;
+         break;
+      }
+      first = false;
+      cpu.at_breakpoint = false;
+      executed++;
+      if (step_one()) {
+         cpu.mid_frame = false;
+         result->reason = RETROLAB_EXEC_FRAME_END;
+         break;
+      }
+      if (mode == RETROLAB_EXEC_STEP) {
+         result->reason = RETROLAB_EXEC_STEPPED;
+         break;
+      }
+   }
+   result->cpu = 0;
+   result->address = next_address();
+   result->executed = executed;
+   return true;
+}
+
+static const struct retrolab_debug_cpu_v1 cpu_table = {
+   sizeof(struct retrolab_debug_cpu_v1), 1,
+   dbg_cpu_count, dbg_cpu_info, dbg_register_count, dbg_register_info,
+   dbg_field_count, dbg_field_info, dbg_register_read, dbg_register_write,
+   dbg_next_instruction, dbg_bus_read, dbg_bus_write,
+};
+
+/* No state while a frame is stopped in the middle: the processor's place in
+ * the frame is not in the state. */
+static const struct retrolab_debug_exec_v1 exec_table = {
+   sizeof(struct retrolab_debug_exec_v1), 1, 0, dbg_run,
+};
+
+static const struct retrolab_debug_break_v1 break_table = {
+   sizeof(struct retrolab_debug_break_v1), 1, dbg_break_kinds, dbg_break_set,
+};
+
+static const struct retrolab_debug_break_v1 lying_break_table = {
+   sizeof(struct retrolab_debug_break_v1), 2, dbg_break_kinds, dbg_break_set,
+};
+
+static const void *RETRO_CALLCONV probe_get_interface(const char *name, uint32_t version)
+{
+   if (version != 1 || !name)
+      return NULL;
+   if (!strcmp(name, RETROLAB_DEBUG_CPU))
+      return &cpu_table;
+   if (!strcmp(name, RETROLAB_DEBUG_EXEC))
+      return &exec_table;
+   if (!strcmp(name, RETROLAB_DEBUG_BREAK))
+      return cpu.lies ? (const void *)&lying_break_table : (const void *)&break_table;
+   return NULL;
+}
+
+static retro_proc_address_t RETRO_CALLCONV probe_get_proc_address(const char *symbol)
+{
+   if (symbol && !strcmp(symbol, RETROLAB_GET_INTERFACE_SYMBOL))
+      return (retro_proc_address_t)probe_get_interface;
+   return NULL;
+}
+
 void retro_set_environment(retro_environment_t callback)
 {
    static const struct retro_variable variables[] = {
       { "rl_probe_start", "Read as the core starts; off|on" },
       { NULL, NULL },
    };
+   static const struct retro_get_proc_address_interface door = { probe_get_proc_address };
    environment = callback;
    environment(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)variables);
+   environment(RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK, (void *)&door);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t callback) { video = callback; }
@@ -261,10 +548,20 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
    (void)device;
 }
 
+static void reset_processor(void)
+{
+   cpu.step = 0;
+   cpu.mid_frame = false;
+   cpu.at_breakpoint = false;
+   cpu.acc = 0;
+   cpu.flags = 0;
+}
+
 void retro_reset(void)
 {
    /* The clock keeps running across a reset, as one with a battery does. */
    start_machine();
+   reset_processor();
 }
 
 static void RETRO_CALLCONV on_key(bool down, unsigned keycode, uint32_t character, uint16_t modifiers)
@@ -329,6 +626,16 @@ bool retro_load_game(const struct retro_game_info *game)
    machine.clock_low = (uint32_t)((uint64_t)local & 0xffffffffu);
    machine.clock_high = (uint32_t)((uint64_t)local >> 32);
    start_machine();
+
+   /* What a debugger sees. */
+   {
+      struct retro_memory_map map = { probe_map, sizeof(probe_map) / sizeof(probe_map[0]) };
+      memset(probe_ram, 0, sizeof(probe_ram));
+      reset_processor();
+      cpu.breakpoint_count = 0;
+      cpu.lies = game && game->data && game->size >= 5 && ((const uint8_t *)game->data)[4] == 'L';
+      environment(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
+   }
    /* The game starts on the disc the frontend named, as a disc core does. */
    disc.index = disc.initial_told ? disc.initial : 0;
    return true;
@@ -396,13 +703,15 @@ static void read_other_devices(void)
       RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_A);
 }
 
-void retro_run(void)
+/* What a frame reads as it starts. */
+static int frame_av;
+static uint32_t frame_held;
+
+static void frame_begin(void)
 {
    int av = 3;
    enum retro_execution_phase phase = RETRO_EXECUTION_PHASE_RETAINED;
    struct retro_calendar_time now;
-   uint32_t held;
-   unsigned i;
 
    answers.value[ANSWER_AV_KNOWN] = environment(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av) ? 1 : 0;
    if (!answers.value[ANSWER_AV_KNOWN])
@@ -418,12 +727,20 @@ void retro_run(void)
    }
 
    input_poll();
-   held = buttons_of(0) | (buttons_of(1) << 16);
+   frame_held = buttons_of(0) | (buttons_of(1) << 16);
    read_other_devices();
+   frame_av = av;
+}
+
+/* The frame's work, which its last instruction does. */
+static void frame_end(void)
+{
+   int av = frame_av;
+   unsigned i;
 
    /* The machine. */
    machine.frame++;
-   machine.shift ^= held;
+   machine.shift ^= frame_held;
    machine.shift ^= machine.shift << 13;
    machine.shift ^= machine.shift >> 17;
    machine.shift ^= machine.shift << 5;
@@ -449,6 +766,26 @@ void retro_run(void)
       audio_batch(samples, SAMPLES_PER_FRAME);
       answers.value[ANSWER_SAMPLE_BATCHES]++;
    }
+}
+
+/* Runs the next instruction; true when it was the frame's last. */
+static bool step_one(void)
+{
+   uint32_t before = cpu.acc;
+   cpu.acc += cpu.step + 1;
+   cpu.flags = (uint8_t)((cpu.acc == 0 ? 1 : 0) | (cpu.acc < before ? 2 : 0));
+   if (++cpu.step < PROBE_STEPS)
+      return false;
+   cpu.step = 0;
+   frame_end();
+   return true;
+}
+
+void retro_run(void)
+{
+   frame_begin();
+   while (!step_one())
+      ;
 }
 
 static void note_context(void)
@@ -480,6 +817,10 @@ bool retro_unserialize(const void *data, size_t size)
       return false;
    note_context();
    memcpy(&machine, data, sizeof(machine));
+   /* A state is taken at a frame's boundary. */
+   cpu.step = 0;
+   cpu.mid_frame = false;
+   cpu.at_breakpoint = false;
    return true;
 }
 
