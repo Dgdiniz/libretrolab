@@ -23,7 +23,7 @@ const SYSTEM_RAM = 2
 
 test('the families a core offers are listed, and memory comes from the map', async () => {
   const core = await boot()
-  assert.deepEqual(core.debugFamilies, { memory: true, cpu: true, exec: true, break: true })
+  assert.deepEqual(core.debugFamilies, { memory: true, cpu: true, exec: true, break: true, disasm: true })
   assert.deepEqual(core.debugRefused, [])
   assert.equal(core.requests.find((r) => r.command === 36 + 0x10000)?.result, 'answered')
   assert.equal(core.requests.find((r) => r.command === 33)?.result, 'answered')
@@ -31,7 +31,7 @@ test('the families a core offers are listed, and memory comes from the map', asy
 
 test('a table that says another version is refused, and the rest is kept', async () => {
   const core = await boot([1, 2, 3, 4, 'L'.charCodeAt(0), 0, 0, 0])
-  assert.deepEqual(core.debugFamilies, { memory: true, cpu: true, exec: true, break: false })
+  assert.deepEqual(core.debugFamilies, { memory: true, cpu: true, exec: true, break: false, disasm: true })
   assert.deepEqual(core.debugRefused, ['break'])
 })
 
@@ -206,6 +206,19 @@ test('a reset ends a stop, and the next frame starts from the reset machine', as
   assert.equal(core.midFrame, false)
   assert.equal(core.nextInstruction(0), CODE)
   assert.equal(core.debugRun('run').executed, STEPS)
+})
+
+test('the disassembly comes from the core, and stops where its code ends', async () => {
+  const core = await boot()
+  assert.deepEqual(core.disassemble(0, CODE, 3), [
+    { address: CODE, size: 2, text: 'add acc, #1' },
+    { address: CODE + 2, size: 2, text: 'add acc, #2' },
+    { address: CODE + 4, size: 2, text: 'add acc, #3' },
+  ])
+  assert.equal(core.disassemble(0, CODE + 28, 8).length, 2)
+  assert.deepEqual(core.disassemble(0, 0x2000, 4), [])
+  assert.equal(core.disassemble(0, CODE, 1000).length, STEPS)
+  assert.deepEqual(core.disassemble(1, CODE, 4), [])
 })
 
 test('the answers the probe keeps are still read through the blocks', async () => {

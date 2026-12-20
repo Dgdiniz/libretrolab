@@ -230,6 +230,33 @@ struct retrolab_debug_break_v1
    bool (RETRO_CALLCONV *set)(const struct retrolab_breakpoint *list, uint32_t count);
 };
 
+/* ---- retrolab.debug.disasm ---------------------------------------------
+ *
+ * The disassembly, as the core's own disassembler writes it.
+ */
+#define RETROLAB_DEBUG_DISASM         "retrolab.debug.disasm"
+#define RETROLAB_DEBUG_DISASM_VERSION 1
+
+struct retrolab_instruction
+{
+   uint64_t address;
+   uint32_t size;    /* in bytes */
+   const char *text; /* "mov r0, #0x4000000"; the core's, until the next call */
+};
+
+struct retrolab_debug_disasm_v1
+{
+   uint32_t size;
+   uint32_t version;
+
+   /* Up to `count` instructions of `cpu`, from `address` on, decoded as the
+    * processor would decode them now (in the mode it is in), with the bytes
+    * read with no effect on the machine. Returns how many it wrote to `out`:
+    * fewer where the memory ends or holds no instruction. */
+   uint32_t (RETRO_CALLCONV *disassemble)(uint32_t cpu, uint64_t address, uint32_t count,
+         struct retrolab_instruction *out);
+};
+
 #ifdef __cplusplus
 }
 #endif

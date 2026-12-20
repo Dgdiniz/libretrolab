@@ -305,6 +305,7 @@ int rl_disc_set_initial(unsigned index, const char *path);
 #define RL_DEBUG_CPU    (1u << 1) /* retrolab.debug.cpu */
 #define RL_DEBUG_EXEC   (1u << 2) /* retrolab.debug.exec */
 #define RL_DEBUG_BREAK  (1u << 3) /* retrolab.debug.break */
+#define RL_DEBUG_DISASM (1u << 4) /* retrolab.debug.disasm */
 
 unsigned rl_debug_families(void);
 /* The families the core offered with a table of another size or version
@@ -390,6 +391,14 @@ double rl_debug_result_accessed(void);
  * took the list; with 0 it keeps the one it had. */
 unsigned rl_debug_break_kinds(unsigned cpu);
 int rl_debug_set_breakpoints(const uint32_t *words, unsigned count);
+
+/* retrolab.debug.disasm. rl_debug_disassemble decodes up to `count`
+ * instructions (at most 256) from `address` and returns how many; each is
+ * read with the rl_debug_instruction_* functions until the next call. */
+unsigned rl_debug_disassemble(unsigned cpu, double address, unsigned count);
+double rl_debug_instruction_address(unsigned index);
+unsigned rl_debug_instruction_size(unsigned index);
+const char *rl_debug_instruction_text(unsigned index);
 
 /* ---- what the core asked of the host ----------------------------------- */
 

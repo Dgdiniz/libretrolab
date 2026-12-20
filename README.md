@@ -51,8 +51,9 @@ which commit.
 through libretro's door for them (`RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK`):
 for now the debugging families `retrolab.debug.cpu` (processors, registers,
 memory as each processor's bus maps it), `retrolab.debug.exec` (running in
-pieces smaller than a frame, and why it stopped) and `retrolab.debug.break`
-(breakpoints, as one list). The host answers the memory a debugger shows from
+pieces smaller than a frame, and why it stopped), `retrolab.debug.break`
+(breakpoints, as one list) and `retrolab.debug.disasm` (the disassembly, by
+the core's own disassembler). The host answers the memory a debugger shows from
 the memory map the core declared, and hands the families to the embedding
 program as plain functions (`rl_debug_*` in `host/src/rl_host.h`).
 `spec/debug.md` says what each promises; the families are drafts until each

@@ -19,10 +19,10 @@ Debugging comes in steps, each useful alone:
 |---|---|---|
 | 0, memory | memory viewed, edited and searched; pause and frame advance | nothing: the frontend answers it from libretro's memory map |
 | 1, processor | registers, single steps, breakpoints at an address | `retrolab.debug.cpu`, `retrolab.debug.exec`, `retrolab.debug.break` (execute) |
-| 2, code | read and write breakpoints, disassembly, an instruction log, the call stack | read and write in `retrolab.debug.break`; for the rest, families still to be written |
+| 2, code | read and write breakpoints, disassembly, an instruction log, the call stack | read and write in `retrolab.debug.break`, `retrolab.debug.disasm`; for the log and the call stack, families still to be written |
 
-This draft defines steps 0 and 1, and the read and write breakpoints of
-step 2.
+This draft defines steps 0 and 1, and the read and write breakpoints and
+the disassembly of step 2.
 
 ## The way in
 
@@ -181,6 +181,25 @@ replaces the list, which the core copies; it refuses, keeping the list it
 had, an entry naming a processor or a kind it does not check. An empty list
 disarms.
 
+## `retrolab.debug.disasm`, version 1
+
+The disassembly, as the core's own disassembler writes it: adding debugging
+to a core touches one repository, and the frontend needs no disassembler of
+its own for each processor.
+
+```c
+struct retrolab_instruction { uint64_t address; uint32_t size; const char *text; };
+
+uint32_t disassemble(uint32_t cpu, uint64_t address, uint32_t count, struct retrolab_instruction *out);
+```
+
+Up to `count` instructions of a processor, from `address` on, decoded as the
+processor would decode them now (in the mode it is in: ARM or Thumb, for
+instance), with their bytes read with no effect on the machine. It returns
+how many it wrote, fewer where the memory ends or holds no instruction. A
+text belongs to the core until the next call. Reading the disassembly
+changes nothing in the machine.
+
 ## The tests
 
 - `tests/debug-host.test.mjs` checks the host against the probe core
@@ -195,7 +214,8 @@ disarms.
   before its instruction after the instructions single steps run, a write
   breakpoint on a byte the game changes and a read breakpoint over its RAM,
   read and write breakpoints that never fire leaving the machine as whole
-  frames do, the budget, a state taken in the middle of a frame. It is the families' second
+  frames do, the disassembly following the instructions in memory, the
+  budget, a state taken in the middle of a frame. It is the families' second
   consumer, after a frontend's debugger.
 
 ## Who implements it
@@ -204,11 +224,11 @@ disarms.
   that declares a memory map, and passes the other families to a frontend
   as plain functions (`host/src/rl_host.h`).
 - mGBA, in the `retrolab` branch of our fork, offers `retrolab.debug.cpu`,
-  `.exec` and `.break` (execute, read and write) for Game Boy Advance games,
-  and names the areas of its memory map.
+  `.exec`, `.break` (execute, read and write) and `.disasm` for Game Boy
+  Advance games, and names the areas of its memory map.
 
 ## Not in this draft
 
-Disassembly, the instruction log and the call stack (the rest of step 2);
+The instruction log and the call stack (the rest of step 2);
 and `retrolab.debug.console`, `.video`, `.audio` and `retrolab.capture`,
 which are names kept for interfaces with no consumer yet.

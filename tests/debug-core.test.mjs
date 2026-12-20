@@ -297,6 +297,21 @@ test('a breakpoint never reached lets the frame end', { skip: skipUnless('exec',
   assert.equal(core.debugRun('run').reason, 'frame-end')
 })
 
+test('the disassembly follows the instructions in memory, and reading it changes nothing', { skip: skipUnless('cpu', 'disasm') }, async () => {
+  const core = await boot()
+  for (let frame = 0; frame < 5; frame++) core.runFrame()
+  const before = core.stateHash()
+  const at = core.nextInstruction(0)
+  const list = core.disassemble(0, at, 16)
+  assert.ok(list.length >= 1)
+  assert.equal(list[0].address, at)
+  list.forEach((instruction, i) => {
+    assert.ok(instruction.size > 0 && instruction.text.length > 0, `instruction ${i}`)
+    if (i) assert.equal(instruction.address, list[i - 1].address + list[i - 1].size)
+  })
+  assert.equal(core.stateHash(), before)
+})
+
 test('a step the core cannot do is an error, and changes nothing', { skip: skipUnless('exec') }, async () => {
   const core = await boot()
   core.runFrame()

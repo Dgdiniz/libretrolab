@@ -47,7 +47,7 @@ export function clockOfThisComputer(now = new Date()) {
 }
 
 // What rl_host.h and libretrolab.h number.
-const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8 }
+const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8, disasm: 16 }
 const REGION_FLAGS = { writable: 1, system: 2, save: 4, video: 8, addressed: 16, bigEndian: 32 }
 const REGISTER_FLAGS = { pc: 1, sp: 2, flags: 4, readOnly: 8 }
 const EXEC_MODES = { run: 1, step: 2, finish: 3 }
@@ -447,15 +447,10 @@ export class HostedCore {
   // frame and breakpoints come from the core when it offers them. Addresses
   // are numbers, exact up to 2^53.
 
-  /** What the loaded game offers a debugger: memory, cpu, exec, break. */
+  /** What the loaded game offers a debugger: memory, cpu, exec, break, disasm. */
   get debugFamilies() {
     const bits = this.module._rl_debug_families()
-    return {
-      memory: !!(bits & DEBUG_FAMILIES.memory),
-      cpu: !!(bits & DEBUG_FAMILIES.cpu),
-      exec: !!(bits & DEBUG_FAMILIES.exec),
-      break: !!(bits & DEBUG_FAMILIES.break),
-    }
+    return Object.fromEntries(Object.entries(DEBUG_FAMILIES).map(([name, bit]) => [name, !!(bits & bit)]))
   }
 
   /** The families the core offered with a table of another size or version. */
@@ -674,6 +669,24 @@ export class HostedCore {
       this.module.HEAPU8.set(new Uint8Array(words.buffer), at)
       return !!this.module._rl_debug_set_breakpoints(at, list.length)
     })
+  }
+
+  /**
+   * Up to `count` instructions of a processor from `address` on, as its
+   * disassembler writes them: [{ address, size, text }].
+   */
+  disassemble(cpu, address, count) {
+    const m = this.module
+    const done = m._rl_debug_disassemble(cpu, address, count)
+    const instructions = []
+    for (let i = 0; i < done; i++) {
+      instructions.push({
+        address: m._rl_debug_instruction_address(i),
+        size: m._rl_debug_instruction_size(i),
+        text: m.UTF8ToString(m._rl_debug_instruction_text(i)),
+      })
+    }
+    return instructions
   }
 
   // ---- discs -------------------------------------------------------------

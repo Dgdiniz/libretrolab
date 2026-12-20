@@ -44,6 +44,8 @@
 /* Key events held for the next frame: a hand types far fewer in a frame; one
  * past them is dropped, its key's state still latched. */
 #define RL_KEY_EVENT_CAPACITY 64
+/* The instructions one call of the disassembler hands out at most. */
+#define RL_MAX_INSTRUCTIONS 256
 
 struct rl_option {
    char *key;
@@ -190,6 +192,9 @@ static struct {
       const struct retrolab_debug_cpu_v1 *cpu;
       const struct retrolab_debug_exec_v1 *exec;
       const struct retrolab_debug_break_v1 *breaks;
+      const struct retrolab_debug_disasm_v1 *disasm;
+      struct retrolab_instruction instructions[RL_MAX_INSTRUCTIONS];
+      unsigned instruction_count;
       unsigned refused; /* RL_DEBUG_ families whose table said another size or version */
       struct retro_memory_descriptor *descriptors;
       char **addrspaces;
@@ -2119,6 +2124,8 @@ static void debug_attach(void)
          RETROLAB_DEBUG_EXEC, 1, sizeof(struct retrolab_debug_exec_v1), RL_DEBUG_EXEC);
    host.debug.breaks = (const struct retrolab_debug_break_v1 *)ask_interface(
          RETROLAB_DEBUG_BREAK, 1, sizeof(struct retrolab_debug_break_v1), RL_DEBUG_BREAK);
+   host.debug.disasm = (const struct retrolab_debug_disasm_v1 *)ask_interface(
+         RETROLAB_DEBUG_DISASM, 1, sizeof(struct retrolab_debug_disasm_v1), RL_DEBUG_DISASM);
 }
 
 /* What goes with the game: the interfaces (asked again for the next one), a
@@ -2128,6 +2135,8 @@ static void debug_forget_game(void)
    host.debug.cpu = NULL;
    host.debug.exec = NULL;
    host.debug.breaks = NULL;
+   host.debug.disasm = NULL;
+   host.debug.instruction_count = 0;
    host.debug.refused = 0;
    host.debug.mid_frame = false;
    memset(&host.debug.result, 0, sizeof(host.debug.result));
@@ -2145,6 +2154,8 @@ RL_API unsigned rl_debug_families(void)
       families |= RL_DEBUG_EXEC;
    if (host.debug.breaks)
       families |= RL_DEBUG_BREAK;
+   if (host.debug.disasm)
+      families |= RL_DEBUG_DISASM;
    return families;
 }
 
@@ -2400,6 +2411,37 @@ RL_API int rl_debug_set_breakpoints(const uint32_t *words, unsigned count)
    taken = host.debug.breaks->set(list, count);
    free(list);
    return taken ? 1 : 0;
+}
+
+/* -- retrolab.debug.disasm -- */
+
+RL_API unsigned rl_debug_disassemble(unsigned cpu, double address, unsigned count)
+{
+   unsigned done;
+   host.debug.instruction_count = 0;
+   if (!host.debug.disasm || address < 0)
+      return 0;
+   if (count > RL_MAX_INSTRUCTIONS)
+      count = RL_MAX_INSTRUCTIONS;
+   memset(host.debug.instructions, 0, sizeof(host.debug.instructions));
+   done = host.debug.disasm->disassemble(cpu, (uint64_t)address, count, host.debug.instructions);
+   host.debug.instruction_count = done < count ? done : count;
+   return host.debug.instruction_count;
+}
+
+RL_API double rl_debug_instruction_address(unsigned index)
+{
+   return index < host.debug.instruction_count ? (double)host.debug.instructions[index].address : -1;
+}
+
+RL_API unsigned rl_debug_instruction_size(unsigned index)
+{
+   return index < host.debug.instruction_count ? host.debug.instructions[index].size : 0;
+}
+
+RL_API const char *rl_debug_instruction_text(unsigned index)
+{
+   return index < host.debug.instruction_count ? host.debug.instructions[index].text : NULL;
 }
 
 /* ---- options ------------------------------------------------------------ */

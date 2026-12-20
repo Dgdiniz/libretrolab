@@ -24,7 +24,8 @@
  * mirrored over 0x4000-0x7fff, 16 bytes of ROM at 0, and a hole), and offers
  * the retrolab.debug families of libretrolab.h for a processor of its own: a
  * frame is 16 instructions, at 0x100, 0x102 ... 0x11e, each adding its number
- * plus one to an accumulator; the last one does the frame's work. retro_run
+ * plus one to an accumulator ("add acc, #1" ...); the last one does the
+ * frame's work. retro_run
  * runs the 16 at once. A game whose fifth byte is 'L' offers its breakpoint
  * table with another version than the one asked for, as a core that lies
  * about it would.
@@ -33,6 +34,7 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "libretro.h"
@@ -411,6 +413,33 @@ static bool RETRO_CALLCONV dbg_run(uint32_t mode, uint32_t n, uint64_t budget,
    return true;
 }
 
+/* -- retrolab.debug.disasm -- */
+
+static char probe_texts[PROBE_STEPS][16];
+
+static uint32_t RETRO_CALLCONV dbg_disassemble(uint32_t n, uint64_t address, uint32_t count,
+      struct retrolab_instruction *out)
+{
+   uint32_t done = 0;
+   if (n != 0)
+      return 0;
+   while (done < count && address >= PROBE_CODE && address < PROBE_CODE + 2u * PROBE_STEPS
+         && !((address - PROBE_CODE) & 1)) {
+      unsigned i = (unsigned)((address - PROBE_CODE) / 2);
+      snprintf(probe_texts[i], sizeof(probe_texts[i]), "add acc, #%u", i + 1);
+      out[done].address = address;
+      out[done].size = 2;
+      out[done].text = probe_texts[i];
+      done++;
+      address += 2;
+   }
+   return done;
+}
+
+static const struct retrolab_debug_disasm_v1 disasm_table = {
+   sizeof(struct retrolab_debug_disasm_v1), 1, dbg_disassemble,
+};
+
 static const struct retrolab_debug_cpu_v1 cpu_table = {
    sizeof(struct retrolab_debug_cpu_v1), 1,
    dbg_cpu_count, dbg_cpu_info, dbg_register_count, dbg_register_info,
@@ -442,6 +471,8 @@ static const void *RETRO_CALLCONV probe_get_interface(const char *name, uint32_t
       return &exec_table;
    if (!strcmp(name, RETROLAB_DEBUG_BREAK))
       return cpu.lies ? (const void *)&lying_break_table : (const void *)&break_table;
+   if (!strcmp(name, RETROLAB_DEBUG_DISASM))
+      return &disasm_table;
    return NULL;
 }
 
