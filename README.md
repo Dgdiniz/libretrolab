@@ -1,17 +1,39 @@
 # libretrolab
 
-A small libretro frontend that is linked into one core, and the tests a core
-hosted by it has to pass.
+Extensions to the libretro API for what RetroLab needs and libretro does not
+have, the small host that lets a program run a libretro core built into a
+WebAssembly module, and the tests a core has to pass.
+
+The frontend is the program that runs the core: in RetroLab, the app, which
+runs each frame, draws the picture, plays the sound, reads the controls and
+keeps the saves. The host is only the layer inside the core's module that
+answers the core in libretro's terms.
+
+## The extensions
+
+`host/include/libretrolab.h` declares optional extensions a core offers
+through libretro's door for them (`RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK`):
+for now the debugging families `retrolab.debug.cpu` (processors, registers,
+memory as each processor's bus maps it), `retrolab.debug.exec` (running in
+pieces smaller than a frame, and why it stopped), `retrolab.debug.break`
+(breakpoints, as one list) and `retrolab.debug.disasm` (the disassembly, by
+the core's own disassembler). A core that offers none still runs in every
+libretro frontend, and one that offers them runs unchanged where nobody asks
+for them. `spec/debug.md` says what each family promises; the families are
+drafts until each has an implementation and two consumers.
 
 ## The host
 
-`host/src/rl_host.c` answers what a libretro core asks of its frontend
-(video, audio, input, environment requests) and offers the embedding
-program a short list of plain C functions in their place: load a game, run
-one frame, where the picture and the samples are, set the buttons, save and
-load state. One module holds one core and one game; a second instance is a
-second module. `host/web/hosted-core.mjs` wraps a linked module so a page
-deals in bytes, numbers and typed arrays.
+A libretro core calls its frontend's functions in C to hand over a picture
+and sound, to read the controls and to ask for what it needs. In a browser
+the core is a WebAssembly module, and those functions have to be in the same
+module: `host/src/rl_host.c` is linked into it and answers them (video,
+audio, input, environment requests), and it offers the program that embeds
+the module a short list of plain C functions in their place: load a game,
+run one frame, where the picture and the samples are, set the buttons, save
+and load state. One module holds one core and one game; a second instance is
+a second module. `host/web/hosted-core.mjs` wraps a linked module so a page
+or a test deals in bytes, numbers and typed arrays.
 
 What the host tells a core, beyond the basics:
 
@@ -45,19 +67,9 @@ which refuses a write-only map that a driver accepts.
 `host/include/libretro.h` is the libretro header, unchanged; its README says
 which commit.
 
-## The debugger
-
-`host/include/libretrolab.h` declares optional extensions a core offers
-through libretro's door for them (`RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK`):
-for now the debugging families `retrolab.debug.cpu` (processors, registers,
-memory as each processor's bus maps it), `retrolab.debug.exec` (running in
-pieces smaller than a frame, and why it stopped), `retrolab.debug.break`
-(breakpoints, as one list) and `retrolab.debug.disasm` (the disassembly, by
-the core's own disassembler). The host answers the memory a debugger shows from
-the memory map the core declared, and hands the families to the embedding
-program as plain functions (`rl_debug_*` in `host/src/rl_host.h`).
-`spec/debug.md` says what each promises; the families are drafts until each
-has an implementation and two consumers.
+The host answers the memory a debugger shows from the memory map the core
+declared, and hands the extensions a core offers to the embedding program as
+plain functions (`rl_debug_*` in `host/src/rl_host.h`).
 
 ## The tests
 
