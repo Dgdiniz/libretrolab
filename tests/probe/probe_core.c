@@ -25,12 +25,15 @@
  * later descriptor also covers, and 32-byte windows into a table that
  * `select` makes repeat every 64 bytes from 0x8020), and offers
  * the retrolab.debug families of libretrolab.h for a processor of its own: a
- * frame is 16 instructions, at 0x100, 0x102 ... 0x11e, each adding its number
- * plus one to an accumulator ("add acc, #1" ...); the last one does the
- * frame's work. retro_run
- * runs the 16 at once. A game whose fifth byte is 'L' offers its breakpoint
- * table with another version than the one asked for, as a core that lies
- * about it would.
+ * frame is 16 instructions of two bytes, at 0x100, 0x102 ... 0x11e, which its
+ * bus reads there, each adding its number plus one to an accumulator ("add
+ * acc, #1" ...); the last one does the frame's work. retro_run
+ * runs the 16 at once. A game whose fifth byte is 'C' runs a program that
+ * calls: the instruction at 0x102 calls 0x110, which calls 0x118, and each
+ * returns, the 16 still running once each in a frame. It logs up to 64 of
+ * the instructions it runs, and follows its calls. A game whose fifth byte
+ * is 'L' offers its breakpoint table with another version than the one asked
+ * for, as a core that lies about it would.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -196,10 +199,43 @@ static struct {
    uint32_t stopped_at; /* which one */
    uint32_t acc;
    uint8_t flags;       /* bit 0: acc is zero; bit 1: the last add carried */
+   uint16_t sp;         /* a call moves it down two bytes, a return up */
    struct retrolab_breakpoint breakpoints[PROBE_MAX_BREAKPOINTS];
    uint32_t breakpoint_count;
    bool lies;
+   bool calling;        /* the game runs the program that calls */
 } cpu;
+
+/* The code: two bytes at each of 0x100 ... 0x11e. "A0 n" adds n to the
+ * accumulator; in the program that calls, "C0 t" calls 0x100 + t and
+ * "C1 00" returns. */
+#define PROBE_STACK_TOP (PROBE_RAM + 64)
+static uint8_t probe_code[2 * PROBE_STEPS];
+
+/* The order the program that calls runs its instructions in: main, from
+ * 0x100, calls g at 0x110, which calls h at 0x118; h returns to g at 0x114,
+ * g to main at 0x104, and main ends the frame at 0x10e. */
+static const uint16_t probe_calling_path[PROBE_STEPS] = {
+   0x100, 0x102, 0x110, 0x112, 0x118, 0x11a, 0x11c, 0x11e,
+   0x114, 0x116, 0x104, 0x106, 0x108, 0x10a, 0x10c, 0x10e,
+};
+
+/* The log a frontend armed, and the calls it follows. */
+#define PROBE_LOG_CAPACITY 64
+#define PROBE_DECODED_A_CALL 16
+#define PROBE_MAX_FRAMES 8
+static struct {
+   struct retrolab_logged_instruction entries[PROBE_LOG_CAPACITY];
+   uint32_t capacity; /* 0: no log */
+   uint32_t first;
+   uint32_t count;
+   uint64_t lost;
+} probe_log;
+static struct {
+   bool following;
+   struct retrolab_call_frame frames[PROBE_MAX_FRAMES]; /* the outermost first */
+   uint32_t depth;
+} probe_calls;
 
 static uint32_t picture[WIDTH * HEIGHT];
 static int16_t samples[SAMPLES_PER_FRAME * 2];
@@ -229,6 +265,7 @@ static const struct retrolab_register_info probe_registers[] = {
    { "flags", "status", 8, RETROLAB_REGISTER_FLAGS },
    /* Holds no value, as a register that exists only in some modes. */
    { "shadow", "saved", 32, RETROLAB_REGISTER_READ_ONLY },
+   { "sp", "general", 16, RETROLAB_REGISTER_SP },
 };
 
 static const struct retrolab_register_field probe_flags[] = {
@@ -236,9 +273,15 @@ static const struct retrolab_register_field probe_flags[] = {
    { "C", 1, 1 },
 };
 
+/* The address of the frame's instruction number `step`. */
+static uint32_t address_of(unsigned step)
+{
+   return cpu.calling ? probe_calling_path[step] : PROBE_CODE + 2u * step;
+}
+
 static uint32_t next_address(void)
 {
-   return PROBE_CODE + 2u * cpu.step;
+   return address_of(cpu.step);
 }
 
 static uint32_t RETRO_CALLCONV dbg_cpu_count(void) { return 1; }
@@ -289,6 +332,7 @@ static bool RETRO_CALLCONV dbg_register_read(uint32_t n, uint32_t reg, uint64_t 
       case 0: *value = next_address(); return true;
       case 1: *value = cpu.acc; return true;
       case 2: *value = cpu.flags; return true;
+      case 4: *value = cpu.sp; return true;
       default: return false;
    }
 }
@@ -298,14 +342,24 @@ static bool RETRO_CALLCONV dbg_register_write(uint32_t n, uint32_t reg, uint64_t
    if (n != 0)
       return false;
    switch (reg) {
-      case 0:
+      case 0: {
          /* The next instruction: any of the frame's. */
-         if (value < PROBE_CODE || value >= PROBE_CODE + 2u * PROBE_STEPS || (value & 1))
-            return false;
-         cpu.step = (unsigned)((value - PROBE_CODE) / 2);
-         return true;
+         unsigned step;
+         for (step = 0; step < PROBE_STEPS; step++) {
+            if (address_of(step) == value) {
+               cpu.step = step;
+               return true;
+            }
+         }
+         return false;
+      }
       case 1: cpu.acc = (uint32_t)value; return true;
       case 2: cpu.flags = (uint8_t)(value & 3); return true;
+      case 4:
+         if (value > 0xffff)
+            return false;
+         cpu.sp = (uint16_t)value;
+         return true;
       default: return false;
    }
 }
@@ -318,7 +372,8 @@ static bool RETRO_CALLCONV dbg_next_instruction(uint32_t n, uint64_t *address)
    return true;
 }
 
-/* The bus: the ROM at 0, the RAM at 0x2000, nothing else; 16 bits wide. */
+/* The bus: the ROM at 0, the code at 0x100, the RAM at 0x2000, nothing
+ * else; 16 bits wide. */
 static size_t RETRO_CALLCONV dbg_bus_read(uint32_t n, uint64_t address, void *buffer, size_t length)
 {
    uint8_t *bytes = (uint8_t *)buffer;
@@ -328,6 +383,7 @@ static size_t RETRO_CALLCONV dbg_bus_read(uint32_t n, uint64_t address, void *bu
    for (i = 0; i < length && address + i <= 0xffff; i++) {
       uint64_t at = address + i;
       bytes[i] = at < sizeof(probe_rom) ? probe_rom[at]
+            : at >= PROBE_CODE && at < PROBE_CODE + sizeof(probe_code) ? probe_code[at - PROBE_CODE]
             : at >= PROBE_RAM && at < PROBE_RAM + sizeof(probe_ram) ? probe_ram[at - PROBE_RAM] : 0;
    }
    return i;
@@ -433,6 +489,18 @@ static bool RETRO_CALLCONV dbg_run(uint32_t mode, uint32_t n, uint64_t budget,
 
 /* -- retrolab.debug.disasm -- */
 
+/* The text of the instruction of these two bytes; false for bytes that are
+ * none. */
+static bool text_of(const uint8_t *op, char *text, size_t size)
+{
+   switch (op[0]) {
+      case 0xa0: snprintf(text, size, "add acc, #%u", op[1]); return true;
+      case 0xc0: snprintf(text, size, "call 0x%x", PROBE_CODE | op[1]); return true;
+      case 0xc1: if (op[1]) return false; snprintf(text, size, "ret"); return true;
+      default: return false;
+   }
+}
+
 static char probe_texts[PROBE_STEPS][16];
 
 static uint32_t RETRO_CALLCONV dbg_disassemble(uint32_t n, uint64_t address, uint32_t count,
@@ -444,7 +512,8 @@ static uint32_t RETRO_CALLCONV dbg_disassemble(uint32_t n, uint64_t address, uin
    while (done < count && address >= PROBE_CODE && address < PROBE_CODE + 2u * PROBE_STEPS
          && !((address - PROBE_CODE) & 1)) {
       unsigned i = (unsigned)((address - PROBE_CODE) / 2);
-      snprintf(probe_texts[i], sizeof(probe_texts[i]), "add acc, #%u", i + 1);
+      if (!text_of(&probe_code[2 * i], probe_texts[i], sizeof(probe_texts[i])))
+         break;
       out[done].address = address;
       out[done].size = 2;
       out[done].text = probe_texts[i];
@@ -456,6 +525,150 @@ static uint32_t RETRO_CALLCONV dbg_disassemble(uint32_t n, uint64_t address, uin
 
 static const struct retrolab_debug_disasm_v1 disasm_table = {
    sizeof(struct retrolab_debug_disasm_v1), 1, dbg_disassemble,
+};
+
+/* -- retrolab.debug.log -- */
+
+static uint32_t RETRO_CALLCONV dbg_log_capacity(uint32_t n)
+{
+   return n == 0 ? PROBE_LOG_CAPACITY : 0;
+}
+
+static bool RETRO_CALLCONV dbg_log_arm(uint32_t n, uint32_t entries)
+{
+   if (n != 0 || entries > PROBE_LOG_CAPACITY)
+      return false;
+   memset(&probe_log, 0, sizeof(probe_log));
+   probe_log.capacity = entries;
+   return true;
+}
+
+/* Puts the instruction about to run at the end of the log; a full log lets
+ * its oldest go. */
+static void log_instruction(uint32_t address, const uint8_t *op)
+{
+   struct retrolab_logged_instruction *entry;
+   if (!probe_log.capacity)
+      return;
+   if (probe_log.count == probe_log.capacity) {
+      entry = &probe_log.entries[probe_log.first];
+      probe_log.first = (probe_log.first + 1) % probe_log.capacity;
+      probe_log.lost++;
+   } else {
+      entry = &probe_log.entries[(probe_log.first + probe_log.count) % probe_log.capacity];
+      probe_log.count++;
+   }
+   memset(entry, 0, sizeof(*entry));
+   entry->address = address;
+   entry->size = 2;
+   entry->mode = 0;
+   entry->bytes[0] = op[0];
+   entry->bytes[1] = op[1];
+}
+
+static uint32_t RETRO_CALLCONV dbg_log_read(uint32_t n, struct retrolab_logged_instruction *out,
+      uint32_t count, uint64_t *lost)
+{
+   uint32_t done = 0;
+   if (lost)
+      *lost = 0;
+   if (n != 0)
+      return 0;
+   if (lost)
+      *lost = probe_log.lost;
+   probe_log.lost = 0;
+   while (out && done < count && probe_log.count) {
+      out[done++] = probe_log.entries[probe_log.first];
+      probe_log.first = (probe_log.first + 1) % probe_log.capacity;
+      probe_log.count--;
+   }
+   return done;
+}
+
+/* A few lines a call, so that a frontend calls again for the rest. */
+static char probe_decoded[PROBE_DECODED_A_CALL][16];
+
+static uint32_t RETRO_CALLCONV dbg_log_decode(uint32_t n, const struct retrolab_logged_instruction *in,
+      uint32_t count, struct retrolab_instruction *out)
+{
+   uint32_t done = 0;
+   if (n != 0)
+      return 0;
+   while (done < count && done < PROBE_DECODED_A_CALL) {
+      if (in[done].size != 2 || in[done].mode != 0
+            || !text_of(in[done].bytes, probe_decoded[done], sizeof(probe_decoded[done])))
+         break;
+      out[done].address = in[done].address;
+      out[done].size = 2;
+      out[done].text = probe_decoded[done];
+      done++;
+   }
+   return done;
+}
+
+static const struct retrolab_debug_log_v1 log_table = {
+   sizeof(struct retrolab_debug_log_v1), 1, dbg_log_capacity, dbg_log_arm, dbg_log_read, dbg_log_decode,
+};
+
+/* -- retrolab.debug.calls -- */
+
+static bool RETRO_CALLCONV dbg_calls_follow(uint32_t n, bool on)
+{
+   if (n != 0)
+      return false;
+   if (!on || !probe_calls.following)
+      probe_calls.depth = 0;
+   probe_calls.following = on;
+   return true;
+}
+
+static uint32_t RETRO_CALLCONV dbg_calls_frames(uint32_t n, struct retrolab_call_frame *out, uint32_t count)
+{
+   uint32_t i;
+   if (n != 0 || !probe_calls.following)
+      return 0;
+   for (i = 0; out && i < count && i < probe_calls.depth; i++)
+      out[i] = probe_calls.frames[probe_calls.depth - 1 - i];
+   return probe_calls.depth;
+}
+
+/* What an instruction did to the calls, once it ran: one that calls begins
+ * a frame, whose code starts with the stack the call left; arriving at a
+ * frame's return address with the stack back there ends it and every frame
+ * inside it. A call past the frames kept drops the outermost. */
+static void follow_instruction(uint32_t address, const uint8_t *op)
+{
+   uint32_t next = next_address();
+   if (!probe_calls.following || next == address + 2)
+      return;
+   if (op[0] == 0xc0) {
+      struct retrolab_call_frame *frame;
+      if (probe_calls.depth == PROBE_MAX_FRAMES) {
+         memmove(&probe_calls.frames[0], &probe_calls.frames[1],
+               (PROBE_MAX_FRAMES - 1) * sizeof(probe_calls.frames[0]));
+         probe_calls.depth--;
+      }
+      frame = &probe_calls.frames[probe_calls.depth++];
+      frame->call = address;
+      frame->target = next;
+      frame->return_address = address + 2;
+      frame->stack = cpu.sp;
+      frame->kind = RETROLAB_FRAME_CALL;
+      return;
+   }
+   {
+      uint32_t i = probe_calls.depth;
+      while (i--) {
+         if (probe_calls.frames[i].return_address == next && cpu.sp >= probe_calls.frames[i].stack) {
+            probe_calls.depth = i;
+            return;
+         }
+      }
+   }
+}
+
+static const struct retrolab_debug_calls_v1 calls_table = {
+   sizeof(struct retrolab_debug_calls_v1), 1, dbg_calls_follow, dbg_calls_frames,
 };
 
 static const struct retrolab_debug_cpu_v1 cpu_table = {
@@ -491,6 +704,10 @@ static const void *RETRO_CALLCONV probe_get_interface(const char *name, uint32_t
       return cpu.lies ? (const void *)&lying_break_table : (const void *)&break_table;
    if (!strcmp(name, RETROLAB_DEBUG_DISASM))
       return &disasm_table;
+   if (!strcmp(name, RETROLAB_DEBUG_LOG))
+      return &log_table;
+   if (!strcmp(name, RETROLAB_DEBUG_CALLS))
+      return &calls_table;
    return NULL;
 }
 
@@ -604,6 +821,9 @@ static void reset_processor(void)
    cpu.at_breakpoint = false;
    cpu.acc = 0;
    cpu.flags = 0;
+   cpu.sp = PROBE_STACK_TOP;
+   /* The calls followed were of the machine there before. */
+   probe_calls.depth = 0;
 }
 
 void retro_reset(void)
@@ -683,6 +903,20 @@ bool retro_load_game(const struct retro_game_info *game)
       memset(probe_ram, 0, sizeof(probe_ram));
       for (t = 0; t < sizeof(probe_table); t++)
          probe_table[t] = (uint8_t)t;
+      cpu.calling = game && game->data && game->size >= 5 && ((const uint8_t *)game->data)[4] == 'C';
+      for (t = 0; t < PROBE_STEPS; t++) {
+         probe_code[2 * t] = 0xa0;
+         probe_code[2 * t + 1] = (uint8_t)(t + 1);
+      }
+      if (cpu.calling) {
+         static const uint8_t call_g[2] = { 0xc0, 0x10 }, call_h[2] = { 0xc0, 0x18 }, ret[2] = { 0xc1, 0 };
+         memcpy(&probe_code[0x102 - PROBE_CODE], call_g, 2);
+         memcpy(&probe_code[0x112 - PROBE_CODE], call_h, 2);
+         memcpy(&probe_code[0x116 - PROBE_CODE], ret, 2);
+         memcpy(&probe_code[0x11e - PROBE_CODE], ret, 2);
+      }
+      memset(&probe_log, 0, sizeof(probe_log));
+      probe_calls.following = false;
       reset_processor();
       cpu.breakpoint_count = 0;
       cpu.lies = game && game->data && game->size >= 5 && ((const uint8_t *)game->data)[4] == 'L';
@@ -823,12 +1057,25 @@ static void frame_end(void)
 /* Runs the next instruction; true when it was the frame's last. */
 static bool step_one(void)
 {
-   uint32_t before = cpu.acc;
-   cpu.acc += cpu.step + 1;
-   cpu.flags = (uint8_t)((cpu.acc == 0 ? 1 : 0) | (cpu.acc < before ? 2 : 0));
-   if (++cpu.step < PROBE_STEPS)
+   uint32_t address = next_address();
+   const uint8_t *op = &probe_code[address - PROBE_CODE];
+   bool last;
+   log_instruction(address, op);
+   if (op[0] == 0xa0) {
+      uint32_t before = cpu.acc;
+      cpu.acc += op[1];
+      cpu.flags = (uint8_t)((cpu.acc == 0 ? 1 : 0) | (cpu.acc < before ? 2 : 0));
+   } else if (op[0] == 0xc0) {
+      cpu.sp -= 2;
+   } else {
+      cpu.sp += 2;
+   }
+   last = ++cpu.step == PROBE_STEPS;
+   if (last)
+      cpu.step = 0;
+   follow_instruction(address, op);
+   if (!last)
       return false;
-   cpu.step = 0;
    frame_end();
    return true;
 }
@@ -869,10 +1116,12 @@ bool retro_unserialize(const void *data, size_t size)
       return false;
    note_context();
    memcpy(&machine, data, sizeof(machine));
-   /* A state is taken at a frame's boundary. */
+   /* A state is taken at a frame's boundary, where no call is made. */
    cpu.step = 0;
    cpu.mid_frame = false;
    cpu.at_breakpoint = false;
+   cpu.sp = PROBE_STACK_TOP;
+   probe_calls.depth = 0;
    return true;
 }
 

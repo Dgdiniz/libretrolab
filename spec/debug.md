@@ -19,10 +19,9 @@ Debugging comes in steps, each useful alone:
 |---|---|---|
 | 0, memory | memory viewed, edited and searched; pause and frame advance | nothing: the frontend answers it from libretro's memory map |
 | 1, processor | registers, single steps, breakpoints at an address | `retrolab.debug.cpu`, `retrolab.debug.exec`, `retrolab.debug.break` (execute) |
-| 2, code | read and write breakpoints, disassembly, an instruction log, the call stack | read and write in `retrolab.debug.break`, `retrolab.debug.disasm`; for the log and the call stack, families still to be written |
+| 2, code | read and write breakpoints, disassembly, an instruction log, the call stack | read and write in `retrolab.debug.break`, `retrolab.debug.disasm`, `retrolab.debug.log`, `retrolab.debug.calls` |
 
-This draft defines steps 0 and 1, and the read and write breakpoints and
-the disassembly of step 2.
+This draft defines the three steps.
 
 ## The way in
 
@@ -175,7 +174,8 @@ The rules:
    there, as a frame does after any load, so a core that allows such states
    accepts `retro_run`, and `run`, from one.
 7. **Nothing armed costs nothing.** With no breakpoint and no step, a
-   frontend calls `retro_run`, and the core runs as it always does.
+   frontend calls `retro_run`, and the core runs as it always does. An
+   instruction log or a call stack (below) costs only while it is armed.
 
 ## `retrolab.debug.break`, version 1
 
@@ -211,13 +211,161 @@ how many it wrote, fewer where the memory ends or holds no instruction. A
 text belongs to the core until the next call. Reading the disassembly
 changes nothing in the machine.
 
+## `retrolab.debug.log`, version 1
+
+The instruction log: the instructions a processor ran, in the order it ran
+them, which the core keeps while a frontend asks. A trace is the log read
+out as the game runs, and the last instructions before a stop are the log
+read there.
+
+```c
+struct retrolab_logged_instruction { uint64_t address; uint32_t size; uint32_t mode; uint8_t bytes[16]; };
+
+uint32_t capacity(uint32_t cpu);
+bool arm(uint32_t cpu, uint32_t entries);
+uint32_t read(uint32_t cpu, struct retrolab_logged_instruction *out, uint32_t count, uint64_t *lost);
+uint32_t decode(uint32_t cpu, const struct retrolab_logged_instruction *in, uint32_t count, struct retrolab_instruction *out);
+```
+
+An instruction of the log holds what a line of the disassembly needs, as it
+was when the processor ran it:
+
+- `address`: where it was: the processor's next instruction before it ran,
+  as `next_instruction` gives it and an execute breakpoint names it;
+- `size` and `bytes`: its length, and its bytes as the processor read them,
+  in memory order (a longer instruction keeps its first 16; the rest of the
+  field is 0). They are the bytes that ran even where the memory holds
+  others now: code a game copies to its RAM, or writes over;
+- `mode`: how the processor decoded them, in numbers the core gives its
+  processor's states (the ARM7TDMI: 0 in ARM state, 1 in Thumb state). A
+  frontend keeps it and hands it back to `decode`.
+
+The registers are not in it. With them an entry is several times the size,
+for every instruction a processor runs (an ARM7TDMI runs millions a
+second); a debugger reads the registers where it stops, and steps there.
+
+`decode` gives each logged instruction its line: its address, its size,
+and its text as `retrolab.debug.disasm` writes an instruction of those
+bytes in that mode, decoded from the entry and not from memory, so a
+frontend can keep the entries of a trace and write their text only when it
+writes the file. A text belongs to the core until the next call. It returns
+how many lines it wrote, from the first: fewer when the core decodes no
+more in one call (a frontend calls again from where it stopped), and it
+stops before an entry that holds no instruction of the core's. Where the
+disassembly reads one instruction from two the processor runs one after
+the other (a Thumb long branch, `bl`), the log has the two, each as it ran;
+a core may write each half as the whole instruction when the other half is
+beside it in the same call, and so a frontend that decodes a log in pieces
+lets the pieces overlap by an instruction.
+
+The rules:
+
+1. **One log per processor, started empty.** `capacity(cpu)` is the most
+   instructions the core keeps of a processor: 0 for one it does not log.
+   `arm(cpu, entries)` starts a log of the last `entries`, empty, in the
+   place of any the processor had; 0 stops it and drops what it held. It
+   refuses, changing nothing, a processor the core does not log or more
+   entries than it keeps.
+2. **Every instruction, whichever call runs it.** While a log runs, each
+   instruction the processor runs goes in it once, in order: a frame
+   `retro_run` runs is logged as a frame `run` runs, and a call of `run`
+   adds the instructions it says it ran (`executed`). An instruction an
+   execute breakpoint stopped before has not run, and is not in the log; one
+   that made the read or the write a breakpoint stopped after has, and is.
+3. **Read, and so emptied.** A log that holds `entries` instructions lets
+   the oldest go for each new one. `read` copies the oldest it holds into
+   the frontend's array, in order, at most `count`, and lets them go: reading
+   is how a log is emptied. `lost` says how many instructions the log let go
+   unread since the call before: they ran before the first one copied. A
+   frontend that reads between frames, or between calls of `run` with a
+   budget, loses none while the log holds that many.
+4. **No part of the machine.** A log changes nothing in the machine: frames
+   run with one armed leave the machine frames run without it leave. A
+   state holds none of it, and a state loaded, or a reset, leaves the log
+   as it was, with what ran before still to be read.
+5. **Nothing armed costs nothing.** A core pays for a log while it runs, and
+   not otherwise.
+
+## `retrolab.debug.calls`, version 1
+
+The call stack: the calls a processor is in now, innermost first, which the
+core follows as the processor makes them and returns from them, while a
+frontend asks.
+
+```c
+struct retrolab_call_frame { uint64_t call; uint64_t target; uint64_t return_address; uint64_t stack; uint32_t kind; };
+
+bool follow(uint32_t cpu, bool on);
+uint32_t frames(uint32_t cpu, struct retrolab_call_frame *out, uint32_t count);
+```
+
+A frame is one call:
+
+- `call`: where it was made: the instruction that made it, and of a call
+  made by two instructions the processor runs one after the other (a Thumb
+  long branch), the first;
+- `target`: where it went: the first instruction of the code called;
+- `return_address`: where the processor goes on when it returns;
+- `stack`: the stack pointer the code called starts with (the one the
+  call left, after an instruction that pushes or pops as it calls);
+- `kind`: `RETROLAB_FRAME_CALL` for a call an instruction made, or
+  `RETROLAB_FRAME_INTERRUPT` for an interrupt or another exception the
+  processor took, whose handler runs as if called: `call` is then the
+  instruction it came before (an interrupt of the hardware's) or the one
+  that raised it (a software interrupt), `return_address` where the handler
+  returns to, `target` the vector, and `stack` the stack pointer of the code
+  it interrupted, in that code's mode.
+
+`frames(cpu, out, count)` writes them, innermost first, up to `count`, and
+returns how many there are.
+
+How the core knows: it follows the processor's instructions while
+`follow(cpu, true)` holds, and not before. A frame begins when the
+processor calls code, moving elsewhere with the address to come back to
+left where it keeps it (an ARM's `bl`, or a jump after the link register
+was set to the instruction past it), or takes an exception. It ends when
+the processor comes back to the frame's return address, by whatever
+instruction (`bx lr`, `pop {pc}`, a load of the program counter), with the
+stack pointer of the frame's mode back where the code called started or
+above (a stack that grows down): a branch that lands on the return address
+of its own call, inside a recursion, leaves the stack lower, and is no
+return. The frames inside it end with it. A core may end a frame sooner
+where the program can no longer return through it, the stack pointer of
+the frame's mode being where the code called started or above: the
+ARM7TDMI's ends one whose stack the program released (the stack pointer
+passed above), and the innermost when an instruction sets the program
+counter from the link register (`bx lr`, `mov pc, lr`, `add pc, lr, #8`)
+with the stack pointer where the code called started, wherever it lands (a
+function that changed its return address, to return past the call). A
+frame nothing ends (a task switch to another stack) stays until one
+outside it ends.
+
+What it gives:
+
+- **Before following starts, nothing**: `frames` returns 0, and following
+  costs nothing until then.
+- **Started, no frame.** The calls the processor is in at that moment are
+  not known, and their returns end no frame: the list holds the calls made
+  since. A frontend that wants every frame starts following before the game
+  does. Starting a following that runs leaves it as it is; stopping drops
+  the frames.
+- **After a state is loaded, or a reset, no frame**: the frames were of the
+  machine there before. Following goes on.
+- **At most so many.** A core keeps a bounded number of frames; a call past
+  them drops the outermost, and the list again starts inside the stack.
+  The host keeps the 256 innermost, and says how many there are.
+
+Following changes nothing in the machine, and a state holds none of it.
+
 ## The tests
 
 - `tests/debug-host.test.mjs` checks the host against the probe core
   (`tests/probe/`), which declares a memory map with a mirror and a hole and
-  offers the three families for a processor of 16 instructions a frame: the
-  map's mapping, the families found and refused, the frame boundary, the
-  breakpoint rules, the budget, states in the middle of a frame.
+  offers the families for a processor of 16 instructions a frame, with a
+  program that calls: the map's mapping, the families found and refused,
+  the frame boundary, the breakpoint rules, the budget, states in the
+  middle of a frame, the log read in pieces, full and armed again, its
+  lines, and the frames of the calls and returns step by step.
 - `tests/debug-core.test.mjs` is what a core that offers the families has to
   pass, with any game: the processors' description, registers, the bus and
   the disassembly read with no effect anywhere, the program counter as the
@@ -230,11 +378,19 @@ changes nothing in the machine.
   read and write breakpoints that never fire leaving the machine as whole
   frames do, a write made outside the processor (named by `RL_WATCH`), the
   disassembly following the instructions in memory, the budget, a state
-  taken in the middle of a frame. It is meant to run with games that use
-  interrupts, wait for them and use DMA, where an emulator's own loop is
-  easiest to get wrong: `tests/roms/make_gba_debug_testrom.py` writes two
-  such programs for the Game Boy Advance. It is the families' second
-  consumer, after a frontend's debugger.
+  taken in the middle of a frame; the log against execute breakpoints
+  everywhere and against single steps, with the bytes the bus reads and the
+  lines the disassembly writes, a full log and what it let go, a state
+  loaded and the same frames logged again; frames run with a log armed or
+  the calls followed against frames run whole, at every frame; the call
+  stack step by step, each frame begun where the processor went and ended
+  where it returns or where its stack was left, after a load and a reset,
+  and at functions the game calls (named by `RL_CALL`). It is meant to run
+  with games that use interrupts, wait for them, use DMA and make calls,
+  where an emulator's own loop is easiest to get wrong:
+  `tests/roms/make_gba_debug_testrom.py` writes two such programs for the
+  Game Boy Advance. It is the families' second consumer, after a frontend's
+  debugger.
 
 ## Who implements it
 
@@ -242,11 +398,10 @@ changes nothing in the machine.
   that declares a memory map, and passes the other families to a frontend
   as plain functions (`host/src/rl_host.h`).
 - mGBA, in the `retrolab` branch of our fork, offers `retrolab.debug.cpu`,
-  `.exec`, `.break` (execute, read and write) and `.disasm` for Game Boy
-  Advance games, and names the areas of its memory map.
+  `.exec`, `.break` (execute, read and write), `.disasm`, `.log` and `.calls`
+  for Game Boy Advance games, and names the areas of its memory map.
 
 ## Not in this draft
 
-The instruction log and the call stack (the rest of step 2);
-and `retrolab.debug.console`, `.video`, `.audio` and `retrolab.capture`,
-which are names kept for interfaces with no consumer yet.
+`retrolab.debug.console`, `.video`, `.audio` and `retrolab.capture`, which
+are names kept for interfaces with no consumer yet.

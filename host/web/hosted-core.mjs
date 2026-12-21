@@ -47,13 +47,18 @@ export function clockOfThisComputer(now = new Date()) {
 }
 
 // What rl_host.h and libretrolab.h number.
-const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8, disasm: 16 }
+const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8, disasm: 16, log: 32, calls: 64 }
 const REGION_FLAGS = { writable: 1, system: 2, save: 4, video: 8, addressed: 16, bigEndian: 32 }
 const REGISTER_FLAGS = { pc: 1, sp: 2, flags: 4, readOnly: 8 }
 const EXEC_MODES = { run: 1, step: 2, finish: 3 }
 const EXEC_REASONS = { 1: 'frame-end', 2: 'break', 3: 'stepped', 4: 'budget', 5: 'error' }
 const BREAK_KINDS = { execute: 1, read: 2, write: 4 }
 const ACCESS_NAMES = { 1: 'execute', 2: 'read', 4: 'write' }
+const FRAME_KINDS = { 1: 'call', 2: 'interrupt' }
+/** The bytes of one logged instruction: eight 32-bit words. */
+const LOGGED_BYTES = 32
+/** The lines one call of the core's decoder writes at most. */
+const DECODE_MAX = 256
 
 export class HostedCore {
   /**
@@ -444,10 +449,11 @@ export class HostedCore {
   //
   // Memory is answered by the host from the core's memory map (or, with none,
   // its RAM, SRAM, VRAM and RTC blocks); processors, running in pieces of a
-  // frame and breakpoints come from the core when it offers them. Addresses
-  // are numbers, exact up to 2^53.
+  // frame, breakpoints, the disassembly, the instruction log and the call
+  // stack come from the core when it offers them. Addresses are numbers,
+  // exact up to 2^53.
 
-  /** What the loaded game offers a debugger: memory, cpu, exec, break, disasm. */
+  /** What the loaded game offers a debugger: memory, cpu, exec, break, disasm, log, calls. */
   get debugFamilies() {
     const bits = this.module._rl_debug_families()
     return Object.fromEntries(Object.entries(DEBUG_FAMILIES).map(([name, bit]) => [name, !!(bits & bit)]))
@@ -689,6 +695,106 @@ export class HostedCore {
     return instructions
   }
 
+  /** The most instructions of a processor a log keeps: 0 for one the core does not log. */
+  logCapacity(cpu) {
+    return this.module._rl_debug_log_capacity(cpu)
+  }
+
+  /**
+   * Starts a log of the last `entries` instructions a processor runs, empty,
+   * in the place of any it had; 0 stops it. Whether the core took it.
+   */
+  armLog(cpu, entries) {
+    return !!this.module._rl_debug_log_arm(cpu, entries >>> 0)
+  }
+
+  /**
+   * Takes the oldest instructions the log holds, at most `count`, as the
+   * core wrote them: { bytes, count, lost }, 32 bytes an instruction
+   * (`logEntries` reads them), and `lost` how many the log had let go unread
+   * because it was full.
+   */
+  readLogBytes(cpu, count = 65536) {
+    return this.#withBuffer(count * LOGGED_BYTES, (at) => {
+      const done = this.module._rl_debug_log_read(cpu, at, count)
+      return { bytes: this.module.HEAPU8.slice(at, at + done * LOGGED_BYTES), count: done, lost: this.module._rl_debug_log_lost() }
+    })
+  }
+
+  /** As `readLogBytes`, each instruction as { address, size, mode, bytes }. */
+  readLog(cpu, count = 65536) {
+    const { bytes, lost } = this.readLogBytes(cpu, count)
+    return { entries: logEntries(bytes), lost }
+  }
+
+  /**
+   * The lines of logged instructions, decoded from what each entry holds:
+   * [{ address, size, text }]. Takes the entries as `readLog` gives them, or
+   * their bytes; stops at the first the core cannot decode. Each call of the
+   * core is given an instruction more on either side than the lines it
+   * keeps: a core may write an instruction with the one beside it (a half
+   * of a Thumb long branch as the whole call).
+   */
+  decodeLog(cpu, entries) {
+    const m = this.module
+    const bytes = entries instanceof Uint8Array ? entries : logBytes(entries)
+    const total = Math.floor(bytes.length / LOGGED_BYTES)
+    const lines = []
+    let first = 0
+    while (first < total) {
+      const from = Math.max(0, first - 1)
+      const wanted = Math.min(DECODE_MAX - 2, total - first)
+      const to = Math.min(total, first + wanted + 1)
+      const kept = this.#withBuffer((to - from) * LOGGED_BYTES, (at) => {
+        m.HEAPU8.set(bytes.subarray(from * LOGGED_BYTES, to * LOGGED_BYTES), at)
+        const decoded = m._rl_debug_log_decode(cpu, at, to - from)
+        const end = Math.min(first + wanted, from + decoded)
+        for (let i = first - from; i < end - from; i++) {
+          lines.push({
+            address: m._rl_debug_instruction_address(i),
+            size: m._rl_debug_instruction_size(i),
+            text: m.UTF8ToString(m._rl_debug_instruction_text(i)),
+          })
+        }
+        return Math.max(0, end - first)
+      })
+      if (kept === 0) break
+      first += kept
+    }
+    return lines
+  }
+
+  /** Starts following the calls a processor makes (true), or stops (false). Whether the core took it. */
+  followCalls(cpu, on) {
+    return !!this.module._rl_debug_calls_follow(cpu, on ? 1 : 0)
+  }
+
+  /** How many frames a processor is in: more than `callStack` lists past 256. */
+  callDepth(cpu) {
+    return this.module._rl_debug_call_stack(cpu)
+  }
+
+  /**
+   * The frames a processor is in, innermost first (the 256 innermost):
+   * [{ kind, call, target, returnAddress, stack }], `kind` 'call' or
+   * 'interrupt'. None for a processor that is not followed.
+   */
+  callStack(cpu) {
+    const m = this.module
+    const kept = Math.min(m._rl_debug_call_stack(cpu), 256)
+    const frames = []
+    for (let i = 0; i < kept; i++) {
+      frames.push({
+        kind: FRAME_KINDS[m._rl_debug_frame_kind(i)] ?? null,
+        call: m._rl_debug_frame_call(i),
+        target: m._rl_debug_frame_target(i),
+        returnAddress: m._rl_debug_frame_return(i),
+        stack: m._rl_debug_frame_stack(i),
+      })
+    }
+    return frames
+  }
+
   // ---- discs -------------------------------------------------------------
 
   /** How many discs the core holds: 0 for a core with no disc interface. */
@@ -756,6 +862,40 @@ export class HostedCore {
   unload() {
     this.module._rl_deinit()
   }
+}
+
+/**
+ * Logged instructions as the core writes them, 32 bytes each (rl_host.h):
+ * [{ address, size, mode, bytes }], `bytes` the instruction's own.
+ */
+export function logEntries(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const entries = []
+  for (let at = 0; at + LOGGED_BYTES <= bytes.length; at += LOGGED_BYTES) {
+    const size = view.getUint32(at + 8, true)
+    entries.push({
+      address: view.getUint32(at + 4, true) * 2 ** 32 + view.getUint32(at, true),
+      size,
+      mode: view.getUint32(at + 12, true),
+      bytes: bytes.slice(at + 16, at + 16 + Math.min(size, 16)),
+    })
+  }
+  return entries
+}
+
+/** The bytes the core reads logged instructions from: `logEntries` the other way. */
+export function logBytes(entries) {
+  const bytes = new Uint8Array(entries.length * LOGGED_BYTES)
+  const view = new DataView(bytes.buffer)
+  entries.forEach((entry, i) => {
+    const at = i * LOGGED_BYTES
+    view.setUint32(at, entry.address % 2 ** 32, true)
+    view.setUint32(at + 4, Math.floor(entry.address / 2 ** 32), true)
+    view.setUint32(at + 8, entry.size, true)
+    view.setUint32(at + 12, entry.mode, true)
+    bytes.set(entry.bytes.subarray(0, 16), at + 16)
+  })
+  return bytes
 }
 
 /**

@@ -260,6 +260,122 @@ struct retrolab_debug_disasm_v1
          struct retrolab_instruction *out);
 };
 
+/* ---- retrolab.debug.log ------------------------------------------------
+ *
+ * The instruction log: the instructions a processor ran, in the order it
+ * ran them, which the core keeps while a frontend asks for them. A trace is
+ * the log read out as the game runs.
+ */
+#define RETROLAB_DEBUG_LOG         "retrolab.debug.log"
+#define RETROLAB_DEBUG_LOG_VERSION 1
+
+/* The bytes of an instruction the log keeps: a longer one keeps its first. */
+#define RETROLAB_LOG_BYTES 16
+
+/* One instruction as it ran: what a line of the disassembly needs. 32 bytes,
+ * with no padding. */
+struct retrolab_logged_instruction
+{
+   uint64_t address; /* where it was: the processor's next instruction before it ran */
+   uint32_t size;    /* its length in bytes */
+   uint32_t mode;    /* how the processor decoded it, in numbers of the core's (the
+                      * ARM7TDMI: 0 in ARM state, 1 in Thumb state); decode reads it */
+   uint8_t bytes[RETROLAB_LOG_BYTES]; /* its bytes as the processor read them, in
+                                       * memory order; the rest 0 */
+};
+
+struct retrolab_debug_log_v1
+{
+   uint32_t size;
+   uint32_t version;
+
+   /* The most instructions of `cpu` a log keeps; 0 for a processor whose
+    * instructions the core does not log. */
+   uint32_t (RETRO_CALLCONV *capacity)(uint32_t cpu);
+
+   /* Starts a log of the last `entries` instructions `cpu` runs, empty, in
+    * the place of any it had; 0 stops it and drops what it held. While a log
+    * runs, every instruction the processor runs goes in it once, in order,
+    * whichever call runs it: retro_run as much as run, which adds the
+    * instructions it says it ran. A full log lets the oldest go. A log is no
+    * part of the machine: it changes nothing there, a state holds none of
+    * it, and a state loaded leaves it as it was. Returns false, changing
+    * nothing, for a processor the core does not log or more entries than it
+    * keeps. */
+   bool (RETRO_CALLCONV *arm)(uint32_t cpu, uint32_t entries);
+
+   /* Copies into `out` the oldest instructions the log holds, at most
+    * `count`, in the order they ran, and lets them go; returns how many.
+    * `lost`, when not NULL, gets how many instructions the log let go unread
+    * since the call before, because it was full: they ran before the first
+    * one copied. */
+   uint32_t (RETRO_CALLCONV *read)(uint32_t cpu, struct retrolab_logged_instruction *out,
+         uint32_t count, uint64_t *lost);
+
+   /* The line of each of `count` instructions a log gave, read before (long
+    * before, it may be): its address, its size, and its text as
+    * retrolab.debug.disasm writes an instruction of those bytes in that mode,
+    * decoded from the bytes the entry holds and not from memory; a half of
+    * an instruction the processor runs in two (a Thumb long branch) may be
+    * written as the whole when the other half is beside it in the same call.
+    * A text belongs to the core until the next call. Returns how many it
+    * wrote, from the first: fewer when the core decodes no more in one call,
+    * and it stops before an entry that holds no instruction of the core's. */
+   uint32_t (RETRO_CALLCONV *decode)(uint32_t cpu, const struct retrolab_logged_instruction *in,
+         uint32_t count, struct retrolab_instruction *out);
+};
+
+/* ---- retrolab.debug.calls ----------------------------------------------
+ *
+ * The call stack: the calls a processor is in now, which the core follows
+ * as the processor makes them and returns from them, while a frontend asks.
+ */
+#define RETROLAB_DEBUG_CALLS         "retrolab.debug.calls"
+#define RETROLAB_DEBUG_CALLS_VERSION 1
+
+/* What began a frame. */
+#define RETROLAB_FRAME_CALL      1 /* an instruction called code */
+#define RETROLAB_FRAME_INTERRUPT 2 /* the processor took an interrupt or another exception */
+
+struct retrolab_call_frame
+{
+   uint64_t call;           /* the instruction that made the call: of a call made by two
+                             * instructions (a Thumb long branch), the first; of an
+                             * interrupt, the instruction it came before, or that raised it */
+   uint64_t target;         /* where it went: the first instruction of the code called */
+   uint64_t return_address; /* where the processor goes on when it returns */
+   uint64_t stack;          /* the stack pointer the code called starts with: of an
+                             * interrupt, the one of the code it interrupted */
+   uint32_t kind;           /* RETROLAB_FRAME_ */
+};
+
+struct retrolab_debug_calls_v1
+{
+   uint32_t size;
+   uint32_t version;
+
+   /* Starts following the calls `cpu` makes (true), or stops and drops its
+    * frames (false). Started, the core knows no frame: the calls the
+    * processor is in then are not listed, and their returns end no frame.
+    * Starting a following that runs leaves it as it is. A frame begins when
+    * the processor calls code or takes an exception, and ends when it comes
+    * back to the frame's return address, by whatever instruction, with the
+    * stack pointer of the frame's mode back where the code called started or
+    * above, and the frames inside it with it; a core may end one sooner
+    * where the program can no longer return through it, the stack pointer
+    * of its mode being where the code called started or above (its stack
+    * released, or a return through the link register to elsewhere). A state loaded,
+    * or a reset, drops the frames: they were of the machine there before.
+    * Following changes nothing in the machine, and a state holds none of it.
+    * Returns false for a processor the core does not follow. */
+   bool (RETRO_CALLCONV *follow)(uint32_t cpu, bool on);
+
+   /* The frames `cpu` is in, innermost first, up to `count` of them in
+    * `out`. Returns how many there are: more than `count` when `out` is
+    * short, 0 for a processor that is not followed. */
+   uint32_t (RETRO_CALLCONV *frames)(uint32_t cpu, struct retrolab_call_frame *out, uint32_t count);
+};
+
 #ifdef __cplusplus
 }
 #endif

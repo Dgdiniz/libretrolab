@@ -294,9 +294,10 @@ int rl_disc_set_initial(unsigned index, const char *path);
  *
  * Memory is answered here, from the memory map the core declared or, with
  * none, from the blocks retro_get_memory_data gives. The processors, running
- * in pieces of a frame and breakpoints come from the core, through the
- * retrolab.debug families of libretrolab.h, when it offers them for the
- * loaded game. spec/debug.md says what each promises.
+ * in pieces of a frame, breakpoints, the disassembly, the instruction log
+ * and the call stack come from the core, through the retrolab.debug
+ * families of libretrolab.h, when it offers them for the loaded game.
+ * spec/debug.md says what each promises.
  *
  * Addresses and lengths that may pass 32 bits are doubles: exact to 2^53. */
 
@@ -306,6 +307,8 @@ int rl_disc_set_initial(unsigned index, const char *path);
 #define RL_DEBUG_EXEC   (1u << 2) /* retrolab.debug.exec */
 #define RL_DEBUG_BREAK  (1u << 3) /* retrolab.debug.break */
 #define RL_DEBUG_DISASM (1u << 4) /* retrolab.debug.disasm */
+#define RL_DEBUG_LOG    (1u << 5) /* retrolab.debug.log */
+#define RL_DEBUG_CALLS  (1u << 6) /* retrolab.debug.calls */
 
 unsigned rl_debug_families(void);
 /* The families the core offered with a table of another size or version
@@ -399,6 +402,37 @@ unsigned rl_debug_disassemble(unsigned cpu, double address, unsigned count);
 double rl_debug_instruction_address(unsigned index);
 unsigned rl_debug_instruction_size(unsigned index);
 const char *rl_debug_instruction_text(unsigned index);
+
+/* retrolab.debug.log. A logged instruction is 32 bytes, eight 32-bit words:
+ * its address in two halves, low first; its size; its mode (the core's
+ * number for how the processor decoded it); and its first 16 bytes, in
+ * memory order. rl_debug_log_arm starts a log of the last `entries`
+ * instructions of a processor, empty (0 stops it); rl_debug_log_read copies
+ * the oldest the log holds, at most `count`, into `buffer` (room for `count`
+ * of them, from rl_alloc), lets them go and returns how many, and
+ * rl_debug_log_lost says how many that read found the log had let go unread,
+ * because it was full. rl_debug_log_decode writes the lines of `count`
+ * logged instructions (at most 256) and returns how many, each read with the
+ * rl_debug_instruction_* functions until the next call of it or of
+ * rl_debug_disassemble. */
+unsigned rl_debug_log_capacity(unsigned cpu);
+int rl_debug_log_arm(unsigned cpu, unsigned entries);
+unsigned rl_debug_log_read(unsigned cpu, void *buffer, unsigned count);
+double rl_debug_log_lost(void);
+unsigned rl_debug_log_decode(unsigned cpu, const void *entries, unsigned count);
+
+/* retrolab.debug.calls. rl_debug_calls_follow starts following the calls of
+ * a processor (`on` 1), or stops (0); rl_debug_call_stack returns how many
+ * frames it is in, and keeps the 256 innermost, read with the
+ * rl_debug_frame_* functions, innermost first, until the next call. A
+ * frame's kind is RETROLAB_FRAME_CALL or _INTERRUPT. */
+int rl_debug_calls_follow(unsigned cpu, int on);
+unsigned rl_debug_call_stack(unsigned cpu);
+double rl_debug_frame_call(unsigned index);
+double rl_debug_frame_target(unsigned index);
+double rl_debug_frame_return(unsigned index);
+double rl_debug_frame_stack(unsigned index);
+unsigned rl_debug_frame_kind(unsigned index);
 
 /* ---- what the core asked of the host ----------------------------------- */
 

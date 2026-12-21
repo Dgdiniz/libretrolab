@@ -46,6 +46,14 @@
 #define RL_KEY_EVENT_CAPACITY 64
 /* The instructions one call of the disassembler hands out at most. */
 #define RL_MAX_INSTRUCTIONS 256
+/* The frames of a call stack the host keeps, the innermost. */
+#define RL_MAX_FRAMES 256
+
+/* rl_host.h gives the embedding program a logged instruction as eight
+ * 32-bit words, which is the structure's own layout: the buffer it passes is
+ * handed to the core as it is. */
+_Static_assert(sizeof(struct retrolab_logged_instruction) == 32,
+      "a logged instruction is 32 bytes, with no padding");
 
 struct rl_option {
    char *key;
@@ -193,8 +201,13 @@ static struct {
       const struct retrolab_debug_exec_v1 *exec;
       const struct retrolab_debug_break_v1 *breaks;
       const struct retrolab_debug_disasm_v1 *disasm;
+      const struct retrolab_debug_log_v1 *log;
+      const struct retrolab_debug_calls_v1 *calls;
       struct retrolab_instruction instructions[RL_MAX_INSTRUCTIONS];
       unsigned instruction_count;
+      uint64_t log_lost; /* what the last read of a log said it had let go */
+      struct retrolab_call_frame frames[RL_MAX_FRAMES];
+      unsigned frame_count;
       unsigned refused; /* RL_DEBUG_ families whose table said another size or version */
       struct retro_memory_descriptor *descriptors;
       char **addrspaces;
@@ -1830,8 +1843,9 @@ RL_API void rl_set_fast_savestates(int enabled)
 /* The memory a debugger shows is answered here, from the memory map the core
  * declared (RETRO_ENVIRONMENT_SET_MEMORY_MAPS), or, when it declared none,
  * from the blocks retro_get_memory_data gives. The processors, running in
- * pieces of a frame and breakpoints come from the core, through the
- * retrolab.debug families of libretrolab.h, when it offers them. */
+ * pieces of a frame, breakpoints, the disassembly, the instruction log and
+ * the call stack come from the core, through the retrolab.debug families of
+ * libretrolab.h, when it offers them. */
 
 static void forget_memory_map(void)
 {
@@ -2132,6 +2146,10 @@ static void debug_attach(void)
          RETROLAB_DEBUG_BREAK, 1, sizeof(struct retrolab_debug_break_v1), RL_DEBUG_BREAK);
    host.debug.disasm = (const struct retrolab_debug_disasm_v1 *)ask_interface(
          RETROLAB_DEBUG_DISASM, 1, sizeof(struct retrolab_debug_disasm_v1), RL_DEBUG_DISASM);
+   host.debug.log = (const struct retrolab_debug_log_v1 *)ask_interface(
+         RETROLAB_DEBUG_LOG, 1, sizeof(struct retrolab_debug_log_v1), RL_DEBUG_LOG);
+   host.debug.calls = (const struct retrolab_debug_calls_v1 *)ask_interface(
+         RETROLAB_DEBUG_CALLS, 1, sizeof(struct retrolab_debug_calls_v1), RL_DEBUG_CALLS);
 }
 
 /* What goes with the game: the interfaces (asked again for the next one), a
@@ -2142,7 +2160,11 @@ static void debug_forget_game(void)
    host.debug.exec = NULL;
    host.debug.breaks = NULL;
    host.debug.disasm = NULL;
+   host.debug.log = NULL;
+   host.debug.calls = NULL;
    host.debug.instruction_count = 0;
+   host.debug.log_lost = 0;
+   host.debug.frame_count = 0;
    host.debug.refused = 0;
    host.debug.mid_frame = false;
    memset(&host.debug.result, 0, sizeof(host.debug.result));
@@ -2162,6 +2184,10 @@ RL_API unsigned rl_debug_families(void)
       families |= RL_DEBUG_BREAK;
    if (host.debug.disasm)
       families |= RL_DEBUG_DISASM;
+   if (host.debug.log)
+      families |= RL_DEBUG_LOG;
+   if (host.debug.calls)
+      families |= RL_DEBUG_CALLS;
    return families;
 }
 
@@ -2457,6 +2483,111 @@ RL_API unsigned rl_debug_instruction_size(unsigned index)
 RL_API const char *rl_debug_instruction_text(unsigned index)
 {
    return index < host.debug.instruction_count ? host.debug.instructions[index].text : NULL;
+}
+
+/* -- retrolab.debug.log -- */
+
+RL_API unsigned rl_debug_log_capacity(unsigned cpu)
+{
+   return host.debug.log ? host.debug.log->capacity(cpu) : 0;
+}
+
+RL_API int rl_debug_log_arm(unsigned cpu, unsigned entries)
+{
+   return host.debug.log && host.debug.log->arm(cpu, entries) ? 1 : 0;
+}
+
+/* The oldest instructions the log holds, at most `count`, copied into
+ * `buffer` as the core writes them: rl_host.h gives their words. */
+RL_API unsigned rl_debug_log_read(unsigned cpu, void *buffer, unsigned count)
+{
+   uint64_t lost = 0;
+   unsigned done;
+   host.debug.log_lost = 0;
+   if (!host.debug.log || (count && !buffer))
+      return 0;
+   done = host.debug.log->read(cpu, (struct retrolab_logged_instruction *)buffer, count, &lost);
+   host.debug.log_lost = lost;
+   return done < count ? done : count;
+}
+
+/* How many instructions the last read found the log had let go unread. */
+RL_API double rl_debug_log_lost(void)
+{
+   return (double)host.debug.log_lost;
+}
+
+/* The lines of logged instructions, read with rl_debug_instruction_* as the
+ * disassembly's are. */
+RL_API unsigned rl_debug_log_decode(unsigned cpu, const void *entries, unsigned count)
+{
+   unsigned done;
+   host.debug.instruction_count = 0;
+   if (!host.debug.log || !entries)
+      return 0;
+   if (count > RL_MAX_INSTRUCTIONS)
+      count = RL_MAX_INSTRUCTIONS;
+   memset(host.debug.instructions, 0, sizeof(host.debug.instructions));
+   done = host.debug.log->decode(cpu, (const struct retrolab_logged_instruction *)entries, count,
+         host.debug.instructions);
+   host.debug.instruction_count = done < count ? done : count;
+   return host.debug.instruction_count;
+}
+
+/* -- retrolab.debug.calls -- */
+
+RL_API int rl_debug_calls_follow(unsigned cpu, int on)
+{
+   return host.debug.calls && host.debug.calls->follow(cpu, on != 0) ? 1 : 0;
+}
+
+/* How many frames the processor is in; the innermost of them are kept for
+ * the rl_debug_frame_* functions. */
+RL_API unsigned rl_debug_call_stack(unsigned cpu)
+{
+   unsigned depth;
+   host.debug.frame_count = 0;
+   if (!host.debug.calls)
+      return 0;
+   memset(host.debug.frames, 0, sizeof(host.debug.frames));
+   depth = host.debug.calls->frames(cpu, host.debug.frames, RL_MAX_FRAMES);
+   host.debug.frame_count = depth < RL_MAX_FRAMES ? depth : RL_MAX_FRAMES;
+   return depth;
+}
+
+static const struct retrolab_call_frame *frame_at(unsigned index)
+{
+   return index < host.debug.frame_count ? &host.debug.frames[index] : NULL;
+}
+
+RL_API double rl_debug_frame_call(unsigned index)
+{
+   const struct retrolab_call_frame *frame = frame_at(index);
+   return frame ? (double)frame->call : -1;
+}
+
+RL_API double rl_debug_frame_target(unsigned index)
+{
+   const struct retrolab_call_frame *frame = frame_at(index);
+   return frame ? (double)frame->target : -1;
+}
+
+RL_API double rl_debug_frame_return(unsigned index)
+{
+   const struct retrolab_call_frame *frame = frame_at(index);
+   return frame ? (double)frame->return_address : -1;
+}
+
+RL_API double rl_debug_frame_stack(unsigned index)
+{
+   const struct retrolab_call_frame *frame = frame_at(index);
+   return frame ? (double)frame->stack : -1;
+}
+
+RL_API unsigned rl_debug_frame_kind(unsigned index)
+{
+   const struct retrolab_call_frame *frame = frame_at(index);
+   return frame ? frame->kind : 0;
 }
 
 /* ---- options ------------------------------------------------------------ */

@@ -16,10 +16,12 @@ through libretro's door for them (`RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK`)
 for now the debugging families `retrolab.debug.cpu` (processors, registers,
 memory as each processor's bus maps it), `retrolab.debug.exec` (running in
 pieces smaller than a frame, and why it stopped), `retrolab.debug.break`
-(breakpoints, as one list) and `retrolab.debug.disasm` (the disassembly, by
-the core's own disassembler). A core that offers none still runs in every
-libretro frontend, and one that offers them runs unchanged where nobody asks
-for them. `spec/debug.md` says what each family promises; the families are
+(breakpoints, as one list), `retrolab.debug.disasm` (the disassembly, by
+the core's own disassembler), `retrolab.debug.log` (the instructions a
+processor ran, kept while a frontend asks) and `retrolab.debug.calls` (the
+call stack, followed while a frontend asks). A core that offers none still
+runs in every libretro frontend, and one that offers them runs unchanged
+where nobody asks for them. `spec/debug.md` says what each family promises; the families are
 drafts until each has an implementation and two consumers.
 
 ## The host
@@ -89,8 +91,8 @@ plain functions (`rl_debug_*` in `host/src/rl_host.h`).
   processor of its own.
 - `tests/debug-core.test.mjs` is what a core that offers the debugging
   families has to pass, with any game; `tests/roms/make_gba_debug_testrom.py`
-  writes two Game Boy Advance programs that use interrupts, wait for them
-  and use DMA, the cases a debugger finds hardest.
+  writes two Game Boy Advance programs that use interrupts, wait for them,
+  use DMA and make calls, the cases a debugger finds hardest.
 - `tests/fingerprint.mjs` takes a core's fingerprint with a game: the
   machine state and the picture at fixed frames of a scripted match, from a
   fixed clock. `tests/fingerprint-core.mjs` holds the script and uses
