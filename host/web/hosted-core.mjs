@@ -249,6 +249,15 @@ export class HostedCore {
     this.module._rl_scroll_mouse(vertical | 0, horizontal | 0)
   }
 
+  /**
+   * A finger on the picture, or the mouse for a core that wants a place on it:
+   * `x` and `y` from -32767 (left, top) to 32767 (right, bottom), a larger
+   * number for a place outside; `down` while it is held. From the next frame on.
+   */
+  setPointer(x, y, down) {
+    this.module._rl_set_pointer(x | 0, y | 0, down ? 1 : 0)
+  }
+
   /** Runs one frame and queues its samples. */
   runFrame() {
     const m = this.module

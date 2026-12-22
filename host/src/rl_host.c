@@ -153,6 +153,11 @@ static struct {
       int32_t dx, dy, vertical, horizontal;
       uint32_t buttons;
    } mouse_next, mouse_latched;
+   /* the pointer, on port 0: where a finger or the mouse is on the picture */
+   struct rl_pointer {
+      int32_t x, y;
+      bool down;
+   } pointer_next, pointer_latched;
 
    /* the frame in progress */
    bool presenting;
@@ -898,7 +903,8 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES:
          *(uint64_t *)data = (1u << RETRO_DEVICE_JOYPAD) | (1u << RETRO_DEVICE_MOUSE)
-            | (1u << RETRO_DEVICE_KEYBOARD) | (1u << RETRO_DEVICE_ANALOG);
+            | (1u << RETRO_DEVICE_KEYBOARD) | (1u << RETRO_DEVICE_ANALOG)
+            | (1u << RETRO_DEVICE_POINTER);
          return ANSWERED(command);
       /* A core that takes key presses as events: called as each frame starts,
        * with the events that came since the frame before. */
@@ -1217,6 +1223,26 @@ static int16_t mouse_state(unsigned id)
    }
 }
 
+/* The pointer as a core reads it: a place on the picture, from -0x7fff to
+ * 0x7fff each way. Outside the picture it reads as the edge it went past,
+ * and presses nothing. One finger: a second index is never pressed. */
+static int16_t pointer_state(unsigned index, unsigned id)
+{
+   const struct rl_pointer *p = &host.pointer_latched;
+   const int32_t edge = 0x7fff;
+   bool outside = p->x < -edge || p->x > edge || p->y < -edge || p->y > edge;
+   if (index != 0)
+      return 0;
+   switch (id) {
+      case RETRO_DEVICE_ID_POINTER_X: return (int16_t)(p->x < -edge ? -edge : p->x > edge ? edge : p->x);
+      case RETRO_DEVICE_ID_POINTER_Y: return (int16_t)(p->y < -edge ? -edge : p->y > edge ? edge : p->y);
+      case RETRO_DEVICE_ID_POINTER_PRESSED:
+      case RETRO_DEVICE_ID_POINTER_COUNT: return p->down && !outside;
+      case RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN: return outside;
+      default: return 0;
+   }
+}
+
 static int16_t RETRO_CALLCONV on_input_state(unsigned port, unsigned device, unsigned index, unsigned id)
 {
    if (port >= RL_MAX_PORTS)
@@ -1237,6 +1263,8 @@ static int16_t RETRO_CALLCONV on_input_state(unsigned port, unsigned device, uns
          return id < RETROK_LAST ? (int16_t)((host.keys_latched[id / 32] >> (id % 32)) & 1u) : 0;
       case RETRO_DEVICE_MOUSE:
          return port == 0 ? mouse_state(id) : 0;
+      case RETRO_DEVICE_POINTER:
+         return port == 0 ? pointer_state(index, id) : 0;
       default:
          return 0;
    }
@@ -1290,6 +1318,7 @@ static void forget_game(void)
    host.key_event_count = 0;
    host.mouse_next.dx = host.mouse_next.dy = 0;
    host.mouse_next.vertical = host.mouse_next.horizontal = 0;
+   host.pointer_next.down = false;
    debug_forget_game();
 }
 
@@ -1462,6 +1491,7 @@ static void begin_frame(bool presenting, enum retro_execution_phase phase)
    host.mouse_latched = host.mouse_next;
    host.mouse_next.dx = host.mouse_next.dy = 0;
    host.mouse_next.vertical = host.mouse_next.horizontal = 0;
+   host.pointer_latched = host.pointer_next;
    deliver_key_events();
    host.presenting = presenting;
    host.phase = phase;
@@ -1590,6 +1620,13 @@ RL_API void rl_scroll_mouse(int vertical, int horizontal)
 {
    host.mouse_next.vertical += vertical;
    host.mouse_next.horizontal += horizontal;
+}
+
+RL_API void rl_set_pointer(int x, int y, int down)
+{
+   host.pointer_next.x = x;
+   host.pointer_next.y = y;
+   host.pointer_next.down = down != 0;
 }
 
 /* ---- picture and sound -------------------------------------------------- */

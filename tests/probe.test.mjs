@@ -22,7 +22,8 @@ const A = {
   discInterface: 22, discInitial: 23, discTrayMoves: 24, rotation: 25, optionAtStart: 26,
   inputDevices: 27, keyboardCallback: 28, keyA: 29, keyEvents: 30, lastKey: 31, lastCharacter: 32,
   lastModifiers: 33, keyEventFrame: 34, mouseX: 35, mouseY: 36, mouseButtons: 37, mouseWheel: 38,
-  mousePort1X: 39, analogLeftX: 40, analogRightY: 41, analogButtonA: 42, count: 43,
+  mousePort1X: 39, analogLeftX: 40, analogRightY: 41, analogButtonA: 42, pointerX: 43, pointerY: 44,
+  pointerPressed: 45, pointerTouches: 46, pointerOutside: 47, count: 48,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -294,13 +295,13 @@ test('a picture the core draws on its side is handed turned upright, the turns i
 })
 
 // libretro's device numbers, key codes and modifier bits.
-const DEVICE = { joypad: 1, mouse: 2, keyboard: 3, analog: 5 }
+const DEVICE = { joypad: 1, mouse: 2, keyboard: 3, analog: 5, pointer: 6 }
 const RETROK_A = 97
 const RETROK_LSHIFT = 304
 const RETROKMOD_SHIFT = 1
 const JOYPAD_A = 8
 
-test('the host says it has a keyboard, a mouse and analog sticks, and takes a keyboard callback', async () => {
+test('the host says it has a keyboard, a mouse, analog sticks and a pointer, and takes a keyboard callback', async () => {
   const core = await boot()
   const a = answersOf(core)
   for (const device of Object.values(DEVICE)) assert.equal((a.value(A.inputDevices) >> device) & 1, 1)
@@ -361,6 +362,41 @@ test('the mouse moves by what was added up for the frame, and a frame with no mo
   a = answersOf(core)
   assert.equal(a.signed(A.mouseX), 32767, 'held to what a core reads')
   assert.equal(a.signed(A.mouseY), -32768)
+})
+
+test('the pointer is a place on the picture from the frame after it is set, and stays there', async () => {
+  const core = await boot()
+  core.setPointer(-32767, 1200, true)
+  let a = answersOf(core)
+  assert.equal(a.value(A.pointerPressed), 0, 'not before the next frame')
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.signed(A.pointerX), -32767)
+  assert.equal(a.signed(A.pointerY), 1200)
+  assert.equal(a.value(A.pointerPressed), 1, 'one finger, on port 0 alone')
+  assert.equal(a.value(A.pointerTouches), 1)
+  assert.equal(a.value(A.pointerOutside), 0, 'the edge is on the picture')
+  core.runFrame()
+  assert.equal(answersOf(core).value(A.pointerPressed), 1, 'held while not let go')
+  core.setPointer(500, -600, false)
+  core.runFrame()
+  a = answersOf(core)
+  assert.equal(a.signed(A.pointerX), 500, 'a mouse that presses nothing still has a place')
+  assert.equal(a.signed(A.pointerY), -600)
+  assert.equal(a.value(A.pointerPressed), 0)
+  assert.equal(a.value(A.pointerTouches), 0)
+})
+
+test('a pointer outside the picture reads as the edge it went past, and presses nothing', async () => {
+  const core = await boot()
+  core.setPointer(40000, -32768, true)
+  core.runFrame()
+  const a = answersOf(core)
+  assert.equal(a.signed(A.pointerX), 32767)
+  assert.equal(a.signed(A.pointerY), -32767)
+  assert.equal(a.value(A.pointerPressed), 0)
+  assert.equal(a.value(A.pointerTouches), 0)
+  assert.equal(a.value(A.pointerOutside), 1)
 })
 
 test('a stick reads from the frame after it is set, on its own port, and a held button reads all the way down', async () => {

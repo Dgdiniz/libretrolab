@@ -119,6 +119,14 @@ void rl_move_mouse(int dx, int dy);
 void rl_set_mouse_buttons(uint32_t buttons);
 void rl_scroll_mouse(int vertical, int horizontal);
 
+/* The pointer, on port 0: a finger on the picture, or the mouse for a core
+ * that wants a place on it and not a motion (RETRO_DEVICE_POINTER). `x` and
+ * `y` from -32767, the picture's left and top edge, to 32767, its right and
+ * bottom; `down` 1 while the finger or the mouse button is held. Give a
+ * larger number for a place outside the picture: the core reads the edge,
+ * and no press. Latched at the start of each frame. */
+void rl_set_pointer(int x, int y, int down);
+
 /* ---- picture ----------------------------------------------------------- */
 
 /* The last frame the core presented, as 8-bit RGBA in memory order, rows of

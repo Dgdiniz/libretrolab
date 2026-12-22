@@ -99,6 +99,11 @@ enum answer {
    ANSWER_ANALOG_LEFT_X,       /* port 0's left stick, x, signed */
    ANSWER_ANALOG_RIGHT_Y,      /* port 1's right stick, y, signed */
    ANSWER_ANALOG_BUTTON_A,     /* port 0's A through the analog buttons */
+   ANSWER_POINTER_X,           /* port 0's pointer at the last frame, signed */
+   ANSWER_POINTER_Y,
+   ANSWER_POINTER_PRESSED,     /* 1 pressed, 2 a second finger, 4 port 1's, which no pointer is on */
+   ANSWER_POINTER_TOUCHES,     /* fingers on the picture */
+   ANSWER_POINTER_OUTSIDE,     /* the pointer is off the picture */
    ANSWER_COUNT
 };
 
@@ -987,6 +992,18 @@ static void read_other_devices(void)
       RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
    answers.value[ANSWER_ANALOG_BUTTON_A] = (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_ANALOG,
       RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_A);
+   answers.value[ANSWER_POINTER_X] =
+      (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+   answers.value[ANSWER_POINTER_Y] =
+      (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+   answers.value[ANSWER_POINTER_PRESSED] =
+      (input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) ? 1u : 0u)
+      | (input_state(0, RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_PRESSED) ? 2u : 0u)
+      | (input_state(1, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) ? 4u : 0u);
+   answers.value[ANSWER_POINTER_TOUCHES] =
+      (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_COUNT);
+   answers.value[ANSWER_POINTER_OUTSIDE] =
+      (uint32_t)(int32_t)input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN);
 }
 
 /* What a frame reads as it starts. */
