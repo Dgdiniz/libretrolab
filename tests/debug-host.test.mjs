@@ -469,6 +469,14 @@ test('following the calls changes nothing in the machine', async () => {
   }
 })
 
+test('a debugger runs nothing once the core asked for its game to be ended', async () => {
+  const core = await boot([1, 2, 3, 4, 'E'.charCodeAt(0), 1])
+  assert.equal(core.debugRun('run').reason, 'frame-end')
+  assert.equal(core.ended, true)
+  assert.equal(core.debugRun('step').reason, 'error')
+  assert.equal(core.frameCount, 1)
+})
+
 test('the answers the probe keeps are still read through the blocks', async () => {
   const core = await boot()
   assert.notEqual(core.memory(SYSTEM_RAM), null)

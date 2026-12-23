@@ -61,6 +61,10 @@ What the host tells a core, beyond the basics:
   is noticed, and when it comes back the core is asked to rebuild what it
   had on the card.
 
+What a core tells the program through the host: the messages it asks to be
+shown, and that its game is over or cannot go on, after which no frame runs.
+A core that says so while its game loads refused the game.
+
 A module for such a core is linked with `-DRL_HOST_GPU --js-library
 host/src/rl_gl.js -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
 -sFULL_ES3=1`, and exports `specialHTMLTargets` and `GL` with the other

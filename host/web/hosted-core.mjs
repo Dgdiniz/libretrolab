@@ -46,6 +46,11 @@ export function clockOfThisComputer(now = new Date()) {
   }
 }
 
+function messageOf(module) {
+  const at = module._rl_last_message()
+  return at ? module.UTF8ToString(at).trim() : ''
+}
+
 // What rl_host.h and libretrolab.h number.
 const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8, disasm: 16, log: 32, calls: 64 }
 const REGION_FLAGS = { writable: 1, system: 2, save: 4, video: 8, addressed: 16, bigEndian: 32 }
@@ -164,7 +169,10 @@ export class HostedCore {
       module.HEAPU8.set(game, data)
       loaded = module._rl_load_game(data, game.length, pathPointer)
     }
-    if (!loaded) throw new Error(`the core refused the game ${name}`)
+    if (!loaded) {
+      const shown = messageOf(module)
+      throw new Error(`the core refused the game ${name}${shown ? `: ${shown}` : ''}`)
+    }
     const core = new HostedCore(module, { drawFramesRunAgain })
     if (swapAfterLoad !== null) core.swapDisc(swapAfterLoad)
     return core
@@ -293,6 +301,20 @@ export class HostedCore {
 
   reset() {
     this.module._rl_reset()
+  }
+
+  /**
+   * Whether the core asked for its game to be ended: it is over, or it cannot
+   * go on, and `lastMessage` has what the core said of it. No frame runs from
+   * then on.
+   */
+  get ended() {
+    return !!this.module._rl_ended?.()
+  }
+
+  /** The message the core asked to be shown in the last frame, or as its game loaded; empty with none. */
+  get lastMessage() {
+    return messageOf(this.module)
   }
 
   // ---- picture -----------------------------------------------------------

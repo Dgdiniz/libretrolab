@@ -35,6 +35,11 @@
  * is 'L' offers its breakpoint table with another version than the one asked
  * for, as a core that lies about it would.
  *
+ * A game whose fifth byte is 'E' shows a message and asks to be ended: on
+ * the frame its sixth byte numbers, or, with 0 there, as it loads, after the
+ * core has everything ready to say yes to it. One whose fifth byte is 'S'
+ * only shows the message.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <stdbool.h>
@@ -104,6 +109,7 @@ enum answer {
    ANSWER_POINTER_PRESSED,     /* 1 pressed, 2 a second finger, 4 port 1's, which no pointer is on */
    ANSWER_POINTER_TOUCHES,     /* fingers on the picture */
    ANSWER_POINTER_OUTSIDE,     /* the pointer is off the picture */
+   ANSWER_END_TAKEN,           /* the frontend took the request to end the game */
    ANSWER_COUNT
 };
 
@@ -245,6 +251,20 @@ static struct {
 static uint32_t picture[WIDTH * HEIGHT];
 static int16_t samples[SAMPLES_PER_FRAME * 2];
 static uint32_t seed;
+
+/* The frame the game shows its message on, 0 being as it loads, and whether
+ * it then asks to be ended. */
+#define NEVER_SPEAKS UINT32_MAX
+static uint32_t speaks_on = NEVER_SPEAKS;
+static bool ends_there;
+
+static void speak(void)
+{
+   struct retro_message message = { "this game cannot go on", 60 };
+   environment(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+   if (ends_there)
+      answers.value[ANSWER_END_TAKEN] = environment(RETRO_ENVIRONMENT_SHUTDOWN, NULL) ? 1 : 0;
+}
 
 static void on_release(const void *data, size_t size)
 {
@@ -929,6 +949,16 @@ bool retro_load_game(const struct retro_game_info *game)
    }
    /* The game starts on the disc the frontend named, as a disc core does. */
    disc.index = disc.initial_told ? disc.initial : 0;
+
+   speaks_on = NEVER_SPEAKS;
+   if (game && game->data && game->size >= 6) {
+      const uint8_t *bytes = (const uint8_t *)game->data;
+      ends_there = bytes[4] == 'E';
+      if (ends_there || bytes[4] == 'S')
+         speaks_on = bytes[5];
+   }
+   if (speaks_on == 0)
+      speak();
    return true;
 }
 
@@ -1069,6 +1099,8 @@ static void frame_end(void)
       audio_batch(samples, SAMPLES_PER_FRAME);
       answers.value[ANSWER_SAMPLE_BATCHES]++;
    }
+   if (machine.frame == speaks_on)
+      speak();
 }
 
 /* Runs the next instruction; true when it was the frame's last. */

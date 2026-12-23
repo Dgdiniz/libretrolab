@@ -449,8 +449,17 @@ unsigned rl_env_command(unsigned index);
 unsigned rl_env_calls(unsigned index);
 int rl_env_result(unsigned index);
 
-/* The last message the core asked the frontend to show, or NULL. */
+/* The last message the core asked the frontend to show since the last frame
+ * started, or as its game loaded; NULL when it asked for none. */
 const char *rl_last_message(void);
+
+/* 1 once the core asked for its game to be ended
+ * (RETRO_ENVIRONMENT_SHUTDOWN): the game is over, or it cannot go on, and
+ * rl_last_message has what the core said of it, if anything. No frame runs
+ * after that; what is left to do is to read the save memory and unload the
+ * game. A core that asks while its game loads refused it: rl_load_game then
+ * returns 0. */
+int rl_ended(void);
 
 /* Log lines at or above this level are written to stderr (enum
  * retro_log_level; the default is RETRO_LOG_WARN). */

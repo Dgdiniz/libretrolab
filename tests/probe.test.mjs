@@ -23,7 +23,7 @@ const A = {
   inputDevices: 27, keyboardCallback: 28, keyA: 29, keyEvents: 30, lastKey: 31, lastCharacter: 32,
   lastModifiers: 33, keyEventFrame: 34, mouseX: 35, mouseY: 36, mouseButtons: 37, mouseWheel: 38,
   mousePort1X: 39, analogLeftX: 40, analogRightY: 41, analogButtonA: 42, pointerX: 43, pointerY: 44,
-  pointerPressed: 45, pointerTouches: 46, pointerOutside: 47, count: 48,
+  pointerPressed: 45, pointerTouches: 46, pointerOutside: 47, endTaken: 48, count: 49,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -415,4 +415,64 @@ test('a stick reads from the frame after it is set, on its own port, and a held 
   a = answersOf(core)
   assert.equal(a.signed(A.analogLeftX), 32767)
   assert.equal(a.signed(A.analogButtonA), 0)
+})
+
+/** A game that shows a message and asks to be ended on a frame, 0 being as it loads. */
+const endingGame = (frame) => new Uint8Array([1, 2, 3, 4, 'E'.charCodeAt(0), frame])
+/** One that only shows the message. */
+const speakingGame = (frame) => new Uint8Array([1, 2, 3, 4, 'S'.charCodeAt(0), frame])
+
+test('a message is the one of the last frame, or of the load', async () => {
+  const atLoad = await boot({ game: speakingGame(0) })
+  assert.equal(atLoad.lastMessage, 'this game cannot go on')
+  atLoad.runFrame()
+  assert.equal(atLoad.lastMessage, '')
+
+  const later = await boot({ game: speakingGame(2) })
+  later.runFrame()
+  assert.equal(later.lastMessage, '')
+  later.runFrame()
+  assert.equal(later.lastMessage, 'this game cannot go on')
+  assert.equal(later.ended, false)
+  later.runFrame()
+  assert.equal(later.lastMessage, '')
+  assert.equal(later.frameCount, 3)
+})
+
+test('a game the core asks to end runs no more frames, and the page is told, with what the core said', async () => {
+  const core = await boot({ game: endingGame(2) })
+  core.runFrame()
+  assert.equal(core.ended, false)
+  assert.equal(core.lastMessage, '')
+  core.runFrame()
+  assert.equal(core.ended, true)
+  assert.equal(core.lastMessage, 'this game cannot go on')
+  const a = answersOf(core)
+  assert.equal(a.value(A.endTaken), 1)
+  assert.equal(a.value(A.pictures), 2)
+
+  core.runFrame()
+  core.runFrameHeadless()
+  assert.equal(core.frameCount, 2)
+  assert.equal(answersOf(core).value(A.pictures), 2)
+})
+
+test('a game the core asks to end as it loads was refused, in the words the core showed', async () => {
+  await assert.rejects(boot({ game: endingGame(0) }), /the core refused the game a\.probe: this game cannot go on/)
+})
+
+test('a module takes another game after one the core ended', async () => {
+  const core = await boot({ game: endingGame(1) })
+  core.runFrame()
+  assert.equal(core.ended, true)
+  const m = core.module
+  m._rl_unload_game()
+  assert.equal(m._rl_ended(), 0)
+  const at = m._rl_alloc(8)
+  m.HEAPU8.set([1, 2, 3, 4, 5, 6, 7, 8], at)
+  assert.equal(m._rl_load_game(at, 8, m.stringToNewUTF8('/rl/game/b.probe')), 1)
+  core.runFrame()
+  core.runFrame()
+  assert.equal(core.ended, false)
+  assert.equal(core.frameCount, 2)
 })

@@ -224,6 +224,7 @@ static struct {
    char *system_dir;
    char *save_dir;
    char *message;
+   bool ended; /* the core asked for its game to be ended */
    int log_level;
 } host = { .pixel_format = RETRO_PIXEL_FORMAT_0RGB1555, .log_level = RETRO_LOG_WARN };
 
@@ -992,6 +993,11 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION:
          *(unsigned *)data = 1;
          return ANSWERED(command);
+      /* The game is over or cannot go on: no frame runs from here, and the
+       * embedding program is told through rl_ended. */
+      case RETRO_ENVIRONMENT_SHUTDOWN:
+         host.ended = true;
+         return ANSWERED(command);
 
       case RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE:
          declare_content_overrides((const struct retro_system_content_info_override *)data);
@@ -1322,6 +1328,7 @@ static void forget_game(void)
    host.mouse_next.dx = host.mouse_next.dy = 0;
    host.mouse_next.vertical = host.mouse_next.horizontal = 0;
    host.pointer_next.down = false;
+   host.ended = false;
    debug_forget_game();
 }
 
@@ -1394,6 +1401,15 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
    retro_get_system_av_info(&host.av);
    if (host.gpu.active)
       gpu_start();
+   /* A core that draws with the card may start its game only once it has
+    * one, in its context_reset, after it took the game: what it finds wrong
+    * then it can only say by asking for the end. */
+   if (host.ended) {
+      gpu_stop();
+      retro_unload_game();
+      forget_game();
+      return 0;
+   }
    for (port = 0; port < 2; port++)
       retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
    host.frame_count = 0;
@@ -1484,6 +1500,7 @@ static void deliver_key_events(void)
  * the sound of the frame before are let go. */
 static void begin_frame(bool presenting, enum retro_execution_phase phase)
 {
+   replace_string(&host.message, NULL);
 #ifdef RL_GPU
    if (host.gpu.restored)
       gpu_rebuild();
@@ -1518,13 +1535,16 @@ static void finish_stopped_frame(void)
 
 static void run_one(bool presenting, enum retro_execution_phase phase)
 {
-   if (!host.game_loaded)
+   if (!host.game_loaded || host.ended)
       return;
    if (host.debug.mid_frame && host.debug.exec) {
       finish_stopped_frame();
       return;
    }
    begin_frame(presenting, phase);
+   /* The core may have found, given its card back, that it cannot go on. */
+   if (host.ended)
+      return;
    retro_run();
    host.frame_count++;
 }
@@ -2404,9 +2424,10 @@ RL_API int rl_debug_run(int mode, unsigned cpu, double budget)
    if (!host.game_loaded || !host.debug.exec)
       return 0;
    /* A mode or a processor the core does not know is refused before a frame
-    * starts: starting one hands the core the input for the next frame. */
+    * starts: starting one hands the core the input for the next frame. So is
+    * a run of a game the core asked to end. */
    cpus = host.debug.cpu ? host.debug.cpu->cpu_count() : 1;
-   if (mode < RETROLAB_EXEC_RUN || mode > RETROLAB_EXEC_FINISH_FRAME || cpu >= cpus) {
+   if (mode < RETROLAB_EXEC_RUN || mode > RETROLAB_EXEC_FINISH_FRAME || cpu >= cpus || host.ended) {
       memset(&host.debug.result, 0, sizeof(host.debug.result));
       host.debug.result.reason = RETROLAB_EXEC_ERROR;
       return RETROLAB_EXEC_ERROR;
@@ -2749,6 +2770,11 @@ RL_API int rl_env_result(unsigned index)
 RL_API const char *rl_last_message(void)
 {
    return host.message;
+}
+
+RL_API int rl_ended(void)
+{
+   return host.ended ? 1 : 0;
 }
 
 RL_API void rl_set_log_level(int level)
