@@ -65,7 +65,8 @@ A module for such a core is linked with `-DRL_HOST_GPU --js-library
 host/src/rl_gl.js -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
 -sFULL_ES3=1`, and exports `specialHTMLTargets` and `GL` with the other
 runtime methods. `host/src/rl_gl.js` replaces Emscripten's buffer mapping,
-which refuses a write-only map that a driver accepts.
+which refuses to map for reading and refuses a write-only map that a driver
+accepts, and its wait on a fence, since a page may not wait for the card.
 
 `host/include/libretro.h` is the libretro header, unchanged; its README says
 which commit.
@@ -80,6 +81,8 @@ plain functions (`rl_debug_*` in `host/src/rl_host.h`).
   frontend what a real core asks and keeps the answers where a test reads
   them. `tests/probe.test.mjs` checks the host against it.
 - `tests/hosted-core.test.mjs` exercises the wrapper on any linked core.
+- `tests/gl-library.test.mjs` checks `host/src/rl_gl.js` with stand-ins for
+  what Emscripten links beside it, so it needs no build and no card.
 - `tests/headless.mjs` runs a game without a browser and checks that two
   runs agree, that a state loads and saves back, and that frames run
   without output leave the same machine.
@@ -106,6 +109,7 @@ With the Emscripten tools on the path:
     tests/probe/build.sh /tmp/probe.mjs
     RL_PROBE=/tmp/probe.mjs node --test tests/probe.test.mjs tests/debug-host.test.mjs
     RL_MODULE=/tmp/probe.mjs RL_GAME=README.md node --test tests/hosted-core.test.mjs
+    node --test tests/gl-library.test.mjs
 
 The probe needs no game of anyone's: any file serves as one.
 

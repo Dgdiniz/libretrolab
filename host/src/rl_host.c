@@ -765,7 +765,10 @@ static bool gpu_accept(struct retro_hw_render_callback *cb)
       attributes.stencil = false;
       attributes.antialias = false;
       attributes.premultipliedAlpha = false;
-      attributes.preserveDrawingBuffer = false;
+      /* The canvas is not on the page: the embedding program takes the
+       * picture from it when it wants one, a screenshot between two frames
+       * too, and a browser may otherwise empty it once a task ends. */
+      attributes.preserveDrawingBuffer = true;
       attributes.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
       attributes.enableExtensionsByDefault = true;
       host.gpu.context = emscripten_webgl_create_context(host.gpu.target, &attributes);
