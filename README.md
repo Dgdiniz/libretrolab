@@ -122,7 +122,7 @@ With the Emscripten tools on the path:
     tests/probe/build.sh /tmp/probe.mjs
     RL_PROBE=/tmp/probe.mjs node --test tests/probe.test.mjs tests/debug-host.test.mjs
     RL_MODULE=/tmp/probe.mjs RL_GAME=README.md node --test tests/hosted-core.test.mjs
-    node --test tests/gl-library.test.mjs
+    node --test tests/gl-library.test.mjs tests/threads-library.test.mjs
 
 The probe needs no game of anyone's: any file serves as one.
 
