@@ -72,6 +72,13 @@ runtime methods. `host/src/rl_gl.js` replaces Emscripten's buffer mapping,
 which refuses to map for reading and refuses a write-only map that a driver
 accepts, and its wait on a fence, since a page may not wait for the card.
 
+A module built with threads (`-pthread`) is linked with `--js-library
+host/src/rl_threads.js`: Emscripten has the page wait for its threads'
+messages with a wait nothing ends, and a browser keeps the module's whole
+memory for as long as the page lives with it. With the library the page is
+told by messages instead, and ending the module's workers (`PThread`, exported
+with the other runtime methods) is all it takes to let the module go.
+
 `host/include/libretro.h` is the libretro header, unchanged; its README says
 which commit.
 
@@ -87,6 +94,8 @@ plain functions (`rl_debug_*` in `host/src/rl_host.h`).
 - `tests/hosted-core.test.mjs` exercises the wrapper on any linked core.
 - `tests/gl-library.test.mjs` checks `host/src/rl_gl.js` with stand-ins for
   what Emscripten links beside it, so it needs no build and no card.
+- `tests/threads-library.test.mjs` checks `host/src/rl_threads.js` the same
+  way.
 - `tests/headless.mjs` runs a game without a browser and checks that two
   runs agree, that a state loads and saves back, and that frames run
   without output leave the same machine.
