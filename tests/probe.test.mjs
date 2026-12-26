@@ -1,6 +1,6 @@
 // What the host tells a core, read back from the probe core: a libretro core
-// with no console in it that keeps the frontend's answers where a test can
-// see them (tests/probe/probe_core.c).
+// with no console in it that keeps the host's answers where a test can see
+// them (tests/probe/probe_core.c).
 //
 // usage: tests/probe/build.sh <probe.mjs> && RL_PROBE=<probe.mjs> node --test tests/probe.test.mjs
 //
@@ -23,7 +23,8 @@ const A = {
   inputDevices: 27, keyboardCallback: 28, keyA: 29, keyEvents: 30, lastKey: 31, lastCharacter: 32,
   lastModifiers: 33, keyEventFrame: 34, mouseX: 35, mouseY: 36, mouseButtons: 37, mouseWheel: 38,
   mousePort1X: 39, analogLeftX: 40, analogRightY: 41, analogButtonA: 42, pointerX: 43, pointerY: 44,
-  pointerPressed: 45, pointerTouches: 46, pointerOutside: 47, endTaken: 48, count: 49,
+  pointerPressed: 45, pointerTouches: 46, pointerOutside: 47, endTaken: 48, noPointer: 49,
+  cardTaken: 50, contextResets: 51, contextDestroys: 52, count: 53,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -48,6 +49,18 @@ function answersOf(core) {
   }
 }
 const requestOf = (core, command) => core.requests.find((r) => r.command === command)
+
+/** A game that asks the probe for something: a letter, and a number that goes with it. */
+const askingGame = (letter, number = 0) => new Uint8Array([1, 2, 3, 4, letter.charCodeAt(0), number])
+
+/** Loads another game into the module, its first one gone; whether the core took it. */
+function loadAnother(core, game) {
+  const m = core.module
+  m._rl_unload_game()
+  const at = m._rl_alloc(game.length)
+  m.HEAPU8.set(game, at)
+  return m._rl_load_game(at, game.length, m.stringToNewUTF8('/rl/game/b.probe')) === 1
+}
 
 test('the probe is the core in the module', async () => {
   const core = await boot()
@@ -227,6 +240,129 @@ test('a core that needs its picture gets it on the frames that are run again, an
   assert.equal(core.audioAvailable, 0)
 })
 
+test('a frame drawn for the core alone brings no picture to show', async () => {
+  const core = await boot({ drawFramesRunAgain: true })
+  core.runFrame()
+  assert.equal(core.picture.fresh, true)
+  core.runFrameHeadless()
+  assert.equal(core.picture.fresh, false)
+  core.runFrame()
+  assert.equal(core.picture.fresh, true)
+  // One a caller asks to see is shown, whatever its phase.
+  core.runFrameAs({ present: true, phase: 'replay' })
+  assert.equal(core.picture.fresh, true)
+})
+
+test('before its first frame a game has no picture, and the last one goes with its game', async () => {
+  const core = await boot()
+  const none = { pointer: 0, length: 0, width: 0, height: 0, fresh: false }
+  assert.deepEqual(core.picture, none)
+  assert.equal(core.pictureBytes().length, 0)
+  core.runFrame()
+  assert.equal(core.picture.fresh, true)
+  assert.equal(core.pictureBytes().length, 64 * 48 * 4)
+  core.module._rl_unload_game()
+  assert.deepEqual(core.picture, none)
+  assert.equal(core.pictureBytes().length, 0)
+})
+
+test('a size that changes keeps the largest one the core named, unless it names a larger', async () => {
+  const core = await boot({ game: askingGame('Z') })
+  core.runFrame()
+  const sizes = () => [core.info.baseWidth, core.info.baseHeight, core.info.maxWidth, core.info.maxHeight]
+  assert.deepEqual(sizes(), [64, 48, 64, 48])
+  // On its second frame the core halves its picture and names no largest size.
+  core.runFrame()
+  assert.deepEqual(sizes(), [32, 24, 64, 48])
+  assert.equal(core.info.aspectRatio, 1)
+})
+
+test('a core that names no format for its pictures has the one libretro starts from, in every start of the module', async () => {
+  const core = await boot()
+  assert.equal(core.info.pixelFormat, 'XRGB8888')
+  core.unload()
+  assert.equal(core.module._rl_init(), 1)
+  assert.equal(loadAnother(core, askingGame('F')), true)
+  assert.equal(core.info.pixelFormat, '0RGB1555')
+})
+
+test('a request made with no pointer is answered as libretro says it may be made', async () => {
+  const core = await boot({ game: askingGame('Q') })
+  // What to draw, the options, the kind of state and the phase only ask
+  // whether the host knows them; a disc interface of none takes back the one
+  // given. The timing and the card's context have nothing to read or fill.
+  assert.equal(answersOf(core).value(A.noPointer), 1 | 2 | 4 | 8 | 16)
+  assert.deepEqual([core.discCount, core.disc, core.swapDisc(0)], [0, -1, false], 'the drive went with its interface')
+  assert.equal(core.info.fps, 60)
+  core.runFrame()
+  assert.equal(core.frameCount, 1)
+})
+
+test('an option and a state with nothing in them are refused', async () => {
+  const core = await boot()
+  const m = core.module
+  const text = m.stringToNewUTF8('rl_probe_start')
+  assert.equal(m._rl_set_option(0, text), 0)
+  assert.equal(m._rl_set_option(text, 0), 0)
+  assert.equal(m._rl_state_load(0, core.stateSize), 0)
+  assert.equal(m._rl_state_save(0, core.stateSize), 0)
+  m._rl_free(text)
+})
+
+test('with no room in the module nothing is written, and the caller is told', async () => {
+  const core = await boot()
+  core.runFrame()
+  const state = core.saveState()
+  const m = core.module
+  const alloc = m._rl_alloc
+  const start = m.HEAPU8.slice(0, 4096)
+  m._rl_alloc = () => 0
+  assert.throws(() => core.saveState(), /the module has no room for \d+ bytes/)
+  assert.throws(() => core.loadState(state), /the module has no room/)
+  assert.throws(() => core.stateHash(), /the module has no room/)
+  assert.throws(() => core.readMemory(0x2000, 16), /the module has no room/)
+  assert.deepEqual(m.HEAPU8.slice(0, 4096), start, 'the memory at address 0 is as it was')
+  m._rl_alloc = alloc
+  assert.deepEqual(core.saveState(), state)
+
+  const full = async (given) => Object.assign(await createModule(given), { _rl_alloc: () => 0 })
+  await assert.rejects(
+    HostedCore.create(full, { game: askingGame('S', 9), name: 'a.probe' }),
+    /the module has no room for 6 bytes/,
+  )
+})
+
+test('no text handed to the module is left behind in it', async () => {
+  const held = new Set()
+  const counting = async (given) => {
+    const m = await createModule(given)
+    // The linker's functions put themselves in the module at their first
+    // call: made here, so the counting one below stays there.
+    m._rl_free(0)
+    const { stringToNewUTF8, _rl_free } = m
+    m.stringToNewUTF8 = (text) => {
+      const at = stringToNewUTF8(text)
+      held.add(at)
+      return at
+    }
+    m._rl_free = (at) => {
+      held.delete(at)
+      _rl_free(at)
+    }
+    return m
+  }
+  const core = await HostedCore.create(counting, {
+    game: askingGame('D'), name: 'a.probe', options: [['rl_probe_start', 'on']], startDisc: { index: 1, file: 'disc-2.probe' },
+  })
+  core.setOption('rl_probe_start', 'off')
+  assert.equal(held.size, 0)
+})
+
+test('an option past the room the host has for them stops the start, by its name', async () => {
+  const options = Array.from({ length: 257 }, (_, i) => [`rl_test_${i}`, 'x'])
+  await assert.rejects(boot({ options }), /the host has no room left for the option rl_test_256/)
+})
+
 test('a core is offered the extended disc interface, and the host counts its discs', async () => {
   const core = await boot()
   assert.equal(answersOf(core).value(A.discInterface), 2)
@@ -245,6 +381,34 @@ test('a disc is swapped as a player does: the tray opens, the disc changes, the 
   assert.equal(core.swapDisc(3), false)
   assert.equal(core.disc, 2)
   assert.equal(core.discEjected, false)
+})
+
+test('a disc the drive refuses leaves the tray as it was', async () => {
+  const closed = await boot({ game: askingGame('D', 4) })
+  assert.equal(closed.swapDisc(1), false)
+  assert.equal(closed.disc, 0)
+  assert.equal(closed.discEjected, false)
+
+  const open = await boot({ game: askingGame('D', 1 | 4) })
+  assert.equal(open.discEjected, true)
+  assert.equal(open.swapDisc(1), false)
+  assert.equal(open.disc, 0)
+  assert.equal(open.discEjected, true)
+  // One it takes closes the tray, as a player does.
+  assert.equal(open.swapDisc(2), true)
+  assert.equal(open.disc, 2)
+  assert.equal(open.discEjected, false)
+})
+
+test('a core that starts on its first disc all the same has the one asked for swapped in', async () => {
+  const core = await boot({ game: askingGame('D', 2), startDisc: { index: 2, file: 'disc-3.probe' } })
+  assert.equal(answersOf(core).value(A.discInitial), 3, 'it was told')
+  assert.equal(core.disc, 2)
+  assert.equal(core.discEjected, false)
+  await assert.rejects(
+    boot({ game: askingGame('D', 2 | 4), startDisc: { index: 1, file: 'disc-2.probe' } }),
+    /the core did not take disc 2 of the game a\.probe/,
+  )
 })
 
 test('the disc to start on is told to the core before its game loads', async () => {
@@ -290,6 +454,7 @@ test('a picture the core draws on its side is handed turned upright, the turns i
     // The core names the shape of the picture as shown, so it is handed as it is.
     assert.equal(turned.info.aspectRatio, plain.info.aspectRatio)
     assert.deepEqual([turned.info.maxWidth, turned.info.maxHeight], sideways ? [plain.info.maxHeight, plain.info.maxWidth] : [plain.info.maxWidth, plain.info.maxHeight])
+    assert.deepEqual([turned.info.baseWidth, turned.info.baseHeight], sideways ? [plain.info.baseHeight, plain.info.baseWidth] : [plain.info.baseWidth, plain.info.baseHeight])
   }
   assert.equal(answersOf(plain).value(A.rotation), 0)
 })
@@ -418,9 +583,9 @@ test('a stick reads from the frame after it is set, on its own port, and a held 
 })
 
 /** A game that shows a message and asks to be ended on a frame, 0 being as it loads. */
-const endingGame = (frame) => new Uint8Array([1, 2, 3, 4, 'E'.charCodeAt(0), frame])
+const endingGame = (frame) => askingGame('E', frame)
 /** One that only shows the message. */
-const speakingGame = (frame) => new Uint8Array([1, 2, 3, 4, 'S'.charCodeAt(0), frame])
+const speakingGame = (frame) => askingGame('S', frame)
 
 test('a message is the one of the last frame, or of the load', async () => {
   const atLoad = await boot({ game: speakingGame(0) })
@@ -465,14 +630,39 @@ test('a module takes another game after one the core ended', async () => {
   const core = await boot({ game: endingGame(1) })
   core.runFrame()
   assert.equal(core.ended, true)
-  const m = core.module
-  m._rl_unload_game()
-  assert.equal(m._rl_ended(), 0)
-  const at = m._rl_alloc(8)
-  m.HEAPU8.set([1, 2, 3, 4, 5, 6, 7, 8], at)
-  assert.equal(m._rl_load_game(at, 8, m.stringToNewUTF8('/rl/game/b.probe')), 1)
+  core.module._rl_unload_game()
+  assert.equal(core.ended, false)
+  assert.equal(loadAnother(core, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])), true)
   core.runFrame()
   core.runFrame()
   assert.equal(core.ended, false)
   assert.equal(core.frameCount, 2)
+})
+
+test('what was said of a game is read after it went, and is not taken for the next one\'s', async () => {
+  const core = await boot({ game: speakingGame(1) })
+  core.runFrame()
+  core.module._rl_unload_game()
+  assert.equal(core.lastMessage, 'this game cannot go on')
+  // Refused without a word: there is nothing to show.
+  assert.equal(loadAnother(core, askingGame('N')), false)
+  assert.equal(core.lastMessage, '')
+
+  // Refused with one, which goes as the next game loads.
+  assert.equal(loadAnother(core, endingGame(0)), false)
+  assert.equal(core.lastMessage, 'this game cannot go on')
+  assert.equal(loadAnother(core, askingGame('F')), true)
+  assert.equal(core.lastMessage, '')
+
+  await assert.rejects(boot({ game: askingGame('N') }), /the core refused the game a\.probe$/)
+})
+
+test('a core that asks for the card in a module linked without it is given none, and draws in memory', async () => {
+  const canvas = { getContext: () => assert.fail('the canvas was asked for a context') }
+  const core = await boot({ game: askingGame('G'), gpuCanvas: canvas })
+  assert.equal(answersOf(core).value(A.cardTaken), 0)
+  assert.equal(core.gpuActive, false)
+  core.runFrame()
+  assert.equal(core.pictureBytes().length, 64 * 48 * 4)
+  assert.equal(answersOf(core).value(A.contextResets), 0)
 })

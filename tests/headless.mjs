@@ -15,33 +15,27 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { commandLineOf } from './command-line.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const args = process.argv.slice(2)
-const VALUED = new Set(['--frames', '--json', '--system', '--option'])
-const positional = args.filter((a, i) => !a.startsWith('--') && !VALUED.has(args[i - 1]))
-const every = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []))
-const option = (name, fallback) => {
-  const at = args.indexOf(`--${name}`)
-  return at >= 0 ? args[at + 1] : fallback
-}
-if (positional.length < 2) {
-  console.error('usage: node headless.mjs <module.mjs> <game file> [--frames N] [--json <report.json>]')
-  process.exit(2)
-}
-const [modulePath, gamePath] = positional.map((p) => resolve(p))
-const FRAMES = Number(option('frames', '600'))
+const line = commandLineOf(
+  'node headless.mjs <module.mjs> <game file> [--frames N] [--json <report.json>] [--system <file>]... [--option key=value]... [--short-lived-states]',
+  2,
+  { valued: ['frames', 'json', 'system', 'option'], said: ['short-lived-states'] },
+)
+const [modulePath, gamePath] = line.files.map((p) => resolve(p))
+const FRAMES = Number(line.value('frames', '600'))
 const game = readFileSync(gamePath)
-const systemFiles = every('system').map((path) => [basename(path), readFileSync(resolve(path))])
-const coreOptions = every('option').map((pair) => pair.split('='))
+const systemFiles = line.every('system').map((path) => [basename(path), readFileSync(resolve(path))])
+const coreOptions = line.pairs('option')
 const { default: createCore } = await import(pathToFileURL(modulePath).href)
 
 /** The names of the environment requests, read from the API header itself. */
 function environmentNames() {
   const header = readFileSync(resolve(here, '../host/include/libretro.h'), 'utf8')
   const names = new Map()
-  const line = /^#define\s+(RETRO_ENVIRONMENT_[A-Z0-9_]+)\s+\(?\s*(\d+)\s*(\|\s*RETRO_ENVIRONMENT_EXPERIMENTAL)?\s*(\|\s*RETRO_ENVIRONMENT_PRIVATE)?\s*\)?/gm
-  for (const m of header.matchAll(line)) {
+  const define = /^#define\s+(RETRO_ENVIRONMENT_[A-Z0-9_]+)\s+\(?\s*(\d+)\s*(\|\s*RETRO_ENVIRONMENT_EXPERIMENTAL)?\s*(\|\s*RETRO_ENVIRONMENT_PRIVATE)?\s*\)?/gm
+  for (const m of header.matchAll(define)) {
     const value = Number(m[2]) | (m[3] ? 0x10000 : 0) | (m[4] ? 0x20000 : 0)
     if (!names.has(value)) names.set(value, m[1].replace('RETRO_ENVIRONMENT_', ''))
   }
@@ -55,7 +49,14 @@ function buttonsAt(frame) {
   return order[step % order.length]
 }
 
-const SHORT_LIVED = args.includes('--short-lived-states')
+const SHORT_LIVED = line.has('short-lived-states')
+
+/** Bytes of the core's memory: with no room for them the address would be 0, and writing there spoils the core's own. */
+function room(core, length) {
+  const at = core._rl_alloc(length)
+  if (!at) throw new Error(`the module has no room for ${length} bytes`)
+  return at
+}
 
 async function boot() {
   const core = await createCore({ printErr: (text) => process.stderr.write(`${text}\n`) })
@@ -87,7 +88,7 @@ async function boot() {
     core.FS.writeFile(path, game)
     loaded = core._rl_load_game(0, 0, pathPointer)
   } else {
-    const data = core._rl_alloc(game.length)
+    const data = room(core, game.length)
     core.HEAPU8.set(game, data)
     loaded = core._rl_load_game(data, game.length, pathPointer)
   }
@@ -97,7 +98,7 @@ async function boot() {
 
 function frameBytes(core) {
   const at = core._rl_video_data()
-  const size = core._rl_video_width() * core._rl_video_height() * 4
+  const size = at ? core._rl_video_width() * core._rl_video_height() * 4 : 0
   return core.HEAPU8.subarray(at, at + size)
 }
 
@@ -108,7 +109,7 @@ function audioBytes(core) {
 
 function saveState(core) {
   const size = core._rl_state_size()
-  const at = core._rl_alloc(size)
+  const at = room(core, size)
   const ok = core._rl_state_save(at, size)
   const bytes = core.HEAPU8.slice(at, at + size)
   core._rl_free(at)
@@ -117,7 +118,7 @@ function saveState(core) {
 }
 
 function loadState(core, bytes) {
-  const at = core._rl_alloc(bytes.length)
+  const at = room(core, bytes.length)
   core.HEAPU8.set(bytes, at)
   const ok = core._rl_state_load(at, bytes.length)
   core._rl_free(at)
@@ -263,7 +264,8 @@ const report = {
   requests,
   options,
 }
-if (option('json')) writeFileSync(resolve(option('json')), `${JSON.stringify(report, null, 2)}\n`)
+const jsonPath = line.value('json')
+if (jsonPath) writeFileSync(resolve(jsonPath), `${JSON.stringify(report, null, 2)}\n`)
 
 const failed = Object.entries(checks).filter(([, ok]) => !ok)
 console.log(`${info.library}  ${info.picture} ${info.pixelFormat}  ${info.fps.toFixed(4)} fps  ${report.sampleRates.join(' Hz, then ')} Hz  ${info.region}  (states: ${report.states})`)

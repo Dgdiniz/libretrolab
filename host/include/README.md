@@ -14,6 +14,7 @@ statement at the top.
 SHA-256: `b1d10dfb6d6c1e0565007e1c3700ca92c3ed2c8558de28ce5800816a2f050906`
 
 A commit, not a release: the newest release (`v1.22.2`, November 2025) stops
-before the requests the host answers for rollback and for emulated clocks
-(what becomes of a frame, the calendar clock), which are experimental in the
-header and may still change there.
+before two requests the host answers: what becomes of the machine a frame
+leaves (`RETRO_ENVIRONMENT_GET_EXECUTION_PHASE`), for rollback, and the
+calendar clock (`RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE`), for consoles
+that have one.

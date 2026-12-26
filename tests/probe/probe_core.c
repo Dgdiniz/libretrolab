@@ -40,6 +40,16 @@
  * core has everything ready to say yes to it. One whose fifth byte is 'S'
  * only shows the message.
  *
+ * What else the fifth byte asks for: 'N' is refused without a word. 'F' names
+ * no format for its pictures. 'Z' changes its size on its second frame, to
+ * half, and names no largest one. 'Q' makes, with no pointer, the requests a
+ * frontend must take so. 'D' is about discs, a bit each in the sixth byte: 1
+ * the tray is open as the game starts, 2 the game starts on its first disc
+ * whatever it was told, 4 the drive refuses the second disc. 'G' draws with
+ * the graphics card: it asks for OpenGL ES 3.0 and presents what is in the
+ * frontend's target; with a sixth byte, its largest picture is that many
+ * times 1024 pixels wide.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <stdbool.h>
@@ -110,6 +120,10 @@ enum answer {
    ANSWER_POINTER_TOUCHES,     /* fingers on the picture */
    ANSWER_POINTER_OUTSIDE,     /* the pointer is off the picture */
    ANSWER_END_TAKEN,           /* the frontend took the request to end the game */
+   ANSWER_NO_POINTER,          /* the requests made with none that were taken, a bit each */
+   ANSWER_CARD_TAKEN,          /* the frontend gives a context of the graphics card */
+   ANSWER_CONTEXT_RESETS,      /* times the core was told its context is there */
+   ANSWER_CONTEXT_DESTROYS,    /* times it was told the context goes */
    ANSWER_COUNT
 };
 
@@ -141,6 +155,7 @@ static struct {
    bool ejected;
    bool initial_told;
    unsigned initial;
+   bool second_refused;
 } disc;
 
 static bool RETRO_CALLCONV disc_set_eject(bool ejected)
@@ -155,7 +170,7 @@ static unsigned RETRO_CALLCONV disc_get_index(void) { return disc.index; }
 static bool RETRO_CALLCONV disc_set_index(unsigned index)
 {
    /* A real drive takes a disc only with its tray open. */
-   if (!disc.ejected || index >= DISCS)
+   if (!disc.ejected || index >= DISCS || (disc.second_refused && index == 1))
       return false;
    disc.index = index;
    return true;
@@ -178,6 +193,16 @@ static bool RETRO_CALLCONV disc_set_initial(unsigned index, const char *path)
 }
 static bool RETRO_CALLCONV disc_path(unsigned index, char *path, size_t length) { return false; }
 static bool RETRO_CALLCONV disc_label(unsigned index, char *label, size_t length) { return false; }
+
+/* Drawing with the graphics card. */
+static bool draws_with_card;
+static unsigned card_width;
+static void RETRO_CALLCONV on_context_reset(void) { answers.value[ANSWER_CONTEXT_RESETS]++; }
+static void RETRO_CALLCONV on_context_destroy(void) { answers.value[ANSWER_CONTEXT_DESTROYS]++; }
+
+/* A size that changes while the game runs. */
+static bool changes_size;
+
 /* The debugger's view. */
 #define PROBE_STEPS 16
 #define PROBE_CODE 0x100
@@ -826,7 +851,7 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
    memset(info, 0, sizeof(*info));
    info->geometry.base_width = WIDTH;
    info->geometry.base_height = HEIGHT;
-   info->geometry.max_width = WIDTH;
+   info->geometry.max_width = card_width ? card_width : WIDTH;
    info->geometry.max_height = HEIGHT;
    info->geometry.aspect_ratio = (float)WIDTH / (float)HEIGHT;
    info->timing.fps = FRAMES_PER_SECOND;
@@ -875,9 +900,38 @@ bool retro_load_game(const struct retro_game_info *game)
    struct retro_calendar_time start;
    struct retro_calendar_zone zone;
    int64_t local = 0;
+   const uint8_t *asks = game && game->data && game->size >= 6 ? (const uint8_t *)game->data + 4 : NULL;
+   const uint8_t letter = asks ? asks[0] : 0;
 
-   if (!environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format))
+   if (letter == 'N')
       return false;
+   if (letter != 'F' && !environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format))
+      return false;
+   changes_size = letter == 'Z';
+   if (letter == 'Q')
+      answers.value[ANSWER_NO_POINTER] =
+         (environment(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, NULL) ? 1u : 0u)
+         | (environment(RETRO_ENVIRONMENT_GET_VARIABLE, NULL) ? 2u : 0u)
+         | (environment(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, NULL) ? 4u : 0u)
+         | (environment(RETRO_ENVIRONMENT_GET_EXECUTION_PHASE, NULL) ? 8u : 0u)
+         | (environment(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, NULL) ? 16u : 0u)
+         | (environment(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, NULL) ? 32u : 0u)
+         | (environment(RETRO_ENVIRONMENT_SET_HW_RENDER, NULL) ? 64u : 0u);
+   draws_with_card = false;
+   card_width = 0;
+   answers.value[ANSWER_CARD_TAKEN] = 0;
+   if (letter == 'G') {
+      struct retro_hw_render_callback card;
+      memset(&card, 0, sizeof(card));
+      card.context_type = RETRO_HW_CONTEXT_OPENGLES3;
+      card.context_reset = on_context_reset;
+      card.context_destroy = on_context_destroy;
+      card.depth = true;
+      card.bottom_left_origin = true;
+      draws_with_card = environment(RETRO_ENVIRONMENT_SET_HW_RENDER, &card);
+      answers.value[ANSWER_CARD_TAKEN] = draws_with_card ? 1 : 0;
+      card_width = asks[1] * 1024u;
+   }
    answers.value[ANSWER_BITMASKS] = environment(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL) ? 1 : 0;
    answers.value[ANSWER_INPUT_DEVICES] =
       environment(RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES, &devices) ? (uint32_t)devices : 0;
@@ -949,6 +1003,10 @@ bool retro_load_game(const struct retro_game_info *game)
    }
    /* The game starts on the disc the frontend named, as a disc core does. */
    disc.index = disc.initial_told ? disc.initial : 0;
+   disc.ejected = letter == 'D' && (asks[1] & 1);
+   disc.second_refused = letter == 'D' && (asks[1] & 4);
+   if (letter == 'D' && (asks[1] & 2))
+      disc.index = 0;
 
    speaks_on = NEVER_SPEAKS;
    if (game && game->data && game->size >= 6) {
@@ -1083,7 +1141,14 @@ static void frame_end(void)
          machine.clock_high++;
    }
 
-   if (av & 1) {
+   if (changes_size && machine.frame == 2) {
+      struct retro_game_geometry geometry = { WIDTH / 2, HEIGHT / 2, 0, 0, 1.0f };
+      environment(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
+   }
+   if ((av & 1) && draws_with_card) {
+      video(RETRO_HW_FRAME_BUFFER_VALID, WIDTH, HEIGHT, 0);
+      answers.value[ANSWER_PICTURES]++;
+   } else if (av & 1) {
       for (i = 0; i < WIDTH * HEIGHT; i++)
          picture[i] = (machine.shift + i * 2654435761u + machine.clock_low) & 0x00ffffffu;
       video(picture, WIDTH, HEIGHT, WIDTH * sizeof(uint32_t));

@@ -11,42 +11,36 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { HostedCore } from '../host/web/hosted-core.mjs'
+import { commandLineOf } from './command-line.mjs'
 import { FINGERPRINT_DEFAULTS, fingerprint, firstDifference } from './fingerprint-core.mjs'
 
-const args = process.argv.slice(2)
-const VALUED = new Set(['--frames', '--every', '--seed', '--json', '--compare', '--system', '--option'])
-const positional = args.filter((a, i) => !a.startsWith('--') && !VALUED.has(args[i - 1]))
-const all = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []))
-const option = (name, fallback) => {
-  const at = args.indexOf(`--${name}`)
-  return at >= 0 ? args[at + 1] : fallback
-}
-if (positional.length < 2) {
-  console.error('usage: node fingerprint.mjs <module.mjs> <game file> [--frames N] [--every N] [--seed N] [--json <out.json>] [--compare <other.json>]')
-  process.exit(2)
-}
-const [modulePath, gamePath] = positional.map((p) => resolve(p))
+const line = commandLineOf(
+  'node fingerprint.mjs <module.mjs> <game file> [--frames N] [--every N] [--seed N] [--system <file>]... [--option key=value]... [--json <out.json>] [--compare <other.json>]',
+  2,
+  { valued: ['frames', 'every', 'seed', 'json', 'compare', 'system', 'option'] },
+)
+const [modulePath, gamePath] = line.files.map((p) => resolve(p))
 const { default: createModule } = await import(pathToFileURL(modulePath).href)
-const files = Object.fromEntries(all('system').map((path) => [basename(path), readFileSync(resolve(path))]))
-const options = all('option').map((pair) => pair.split('='))
+const files = Object.fromEntries(line.every('system').map((path) => [basename(path), readFileSync(resolve(path))]))
+const options = line.pairs('option')
 
 const result = await fingerprint(HostedCore, createModule, {
   game: new Uint8Array(readFileSync(gamePath)),
   name: basename(gamePath),
   files,
   options,
-  frames: Number(option('frames', FINGERPRINT_DEFAULTS.frames)),
-  every: Number(option('every', FINGERPRINT_DEFAULTS.every)),
-  seed: Number(option('seed', FINGERPRINT_DEFAULTS.seed)),
+  frames: Number(line.value('frames', FINGERPRINT_DEFAULTS.frames)),
+  every: Number(line.value('every', FINGERPRINT_DEFAULTS.every)),
+  seed: Number(line.value('seed', FINGERPRINT_DEFAULTS.seed)),
 })
 result.where = `node ${process.version}`
 
 console.log(`${result.library} ${result.version}, ${basename(gamePath)}: ${result.frames} frames, script ${result.seed}`)
 for (const point of result.points) console.log(`  frame ${String(point.frame).padStart(6)}  state ${point.state}  picture ${point.picture}`)
-const json = option('json', null)
+const json = line.value('json')
 if (json) writeFileSync(resolve(json), `${JSON.stringify(result, null, 2)}\n`)
 
-const compare = option('compare', null)
+const compare = line.value('compare')
 if (compare) {
   const other = JSON.parse(readFileSync(resolve(compare), 'utf8'))
   const difference = firstDifference(result, other)

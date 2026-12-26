@@ -21,8 +21,8 @@ the core's own disassembler), `retrolab.debug.log` (the instructions a
 processor ran, kept while a frontend asks) and `retrolab.debug.calls` (the
 call stack, followed while a frontend asks). A core that offers none still
 runs in every libretro frontend, and one that offers them runs unchanged
-where nobody asks for them. `spec/debug.md` says what each family promises; the families are
-drafts until each has an implementation and two consumers.
+where nobody asks for them. `spec/debug.md` says what each family promises;
+the families are drafts until each has an implementation and two consumers.
 
 ## The host
 
@@ -35,7 +35,9 @@ the module a short list of plain C functions in their place: load a game,
 run one frame, where the picture and the samples are, set the buttons, save
 and load state. One module holds one core and one game; a second instance is
 a second module. `host/web/hosted-core.mjs` wraps a linked module so a page
-or a test deals in bytes, numbers and typed arrays.
+or a test deals in bytes, numbers and typed arrays. `spec/core.md` goes
+through the functions in the order a page needs them, and `spec/netplay.md`
+says what online play with rollback adds.
 
 What the host tells a core, beyond the basics:
 
@@ -88,9 +90,12 @@ plain functions (`rl_debug_*` in `host/src/rl_host.h`).
 
 ## The tests
 
-- `tests/probe/` is a libretro core with no console in it: it asks the
-  frontend what a real core asks and keeps the answers where a test reads
-  them. `tests/probe.test.mjs` checks the host against it.
+- `tests/probe/` is a libretro core with no console in it: it asks the host
+  what a real core asks of its frontend, and keeps the answers where a test
+  reads them. `tests/probe.test.mjs` checks the host against it.
+- `tests/gpu-host.test.mjs` checks what the host does for a core that draws
+  with the graphics card, on the probe linked with that support and a
+  stand-in for the WebGL 2 context, so it needs no card.
 - `tests/hosted-core.test.mjs` exercises the wrapper on any linked core.
 - `tests/gl-library.test.mjs` checks `host/src/rl_gl.js` with stand-ins for
   what Emscripten links beside it, so it needs no build and no card.
@@ -116,13 +121,18 @@ plain functions (`rl_debug_*` in `host/src/rl_host.h`).
   nothing of Node, so a page runs the same code: two places whose
   fingerprints agree run the build the same way, which is what a netplay
   session between them needs. `--compare` says where two first part.
+- `tests/command-line.mjs` reads the arguments of `headless.mjs`,
+  `determinism.mjs` and `fingerprint.mjs`; `tests/command-line.test.mjs`
+  checks it.
 
 With the Emscripten tools on the path:
 
     tests/probe/build.sh /tmp/probe.mjs
     RL_PROBE=/tmp/probe.mjs node --test tests/probe.test.mjs tests/debug-host.test.mjs
     RL_MODULE=/tmp/probe.mjs RL_GAME=README.md node --test tests/hosted-core.test.mjs
-    node --test tests/gl-library.test.mjs tests/threads-library.test.mjs
+    tests/probe/build.sh /tmp/probe-gpu.mjs gpu
+    RL_PROBE=/tmp/probe-gpu.mjs node --test tests/gpu-host.test.mjs
+    node --test tests/gl-library.test.mjs tests/threads-library.test.mjs tests/fingerprint-core.test.mjs tests/command-line.test.mjs
 
 The probe needs no game of anyone's: any file serves as one.
 

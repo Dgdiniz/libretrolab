@@ -51,6 +51,27 @@ function messageOf(module) {
   return at ? module.UTF8ToString(at).trim() : ''
 }
 
+/**
+ * `length` bytes of the module's memory. It throws where there is no room:
+ * the address would be 0, and what is written there goes over the core's own
+ * memory.
+ */
+function room(module, length) {
+  const at = module._rl_alloc(length)
+  if (!at) throw new Error(`the module has no room for ${length} bytes`)
+  return at
+}
+
+/** Runs `use` with each text in the module's memory, in the order given, and frees them. */
+function withTexts(module, texts, use) {
+  const pointers = texts.map((text) => module.stringToNewUTF8(text))
+  try {
+    return use(...pointers)
+  } finally {
+    for (const at of pointers) module._rl_free(at)
+  }
+}
+
 // What rl_host.h and libretrolab.h number.
 const DEBUG_FAMILIES = { memory: 1, cpu: 2, exec: 4, break: 8, disasm: 16, log: 32, calls: 64 }
 const REGION_FLAGS = { writable: 1, system: 2, save: 4, video: 8, addressed: 16, bigEndian: 32 }
@@ -109,7 +130,9 @@ export class HostedCore {
    *   `startDisc` is, for a game whose playlist names several discs, the
    *   disc to start on: `{ index, file }`, from 0, and the disc's file name
    *   among the siblings. A core that can be told it before the game loads
-   *   is told it; one that cannot has the disc swapped in once it has.
+   *   is told it; one that cannot, or that starts on its first disc all the
+   *   same, has the disc swapped in once the game has loaded. It throws when
+   *   the core takes it neither way.
    */
   static async create(createModule, { game, name, files = {}, siblings = {}, options = [], clock, drawFramesRunAgain = false, gpuCanvas = null, moduleOptions = {}, startDisc = null }) {
     // A copy: the factory turns the object it is given into the module itself,
@@ -120,12 +143,10 @@ export class HostedCore {
     for (const [file, bytes] of Object.entries(siblings)) {
       module.FS.writeFile(`${GAME_DIR}/${file}`, bytes, { canOwn: true })
     }
-    module._rl_set_directories(module.stringToNewUTF8(SYSTEM_DIR), module.stringToNewUTF8(SAVE_DIR))
+    withTexts(module, [SYSTEM_DIR, SAVE_DIR], (system, save) => module._rl_set_directories(system, save))
     if (gpuCanvas && module.specialHTMLTargets && module._rl_gpu_offer) {
       module.specialHTMLTargets[GPU_TARGET] = gpuCanvas
-      const target = module.stringToNewUTF8(GPU_TARGET)
-      module._rl_gpu_offer(target)
-      module._rl_free(target)
+      withTexts(module, [GPU_TARGET], (target) => module._rl_gpu_offer(target))
     }
     if (clock !== false) {
       const own = clockOfThisComputer()
@@ -135,52 +156,48 @@ export class HostedCore {
       module._rl_set_clock_held(clock?.held ? 1 : 0)
       const zone = clock?.zone ?? (clock?.utcOffsetSeconds === undefined ? own.zone : null)
       if (zone) {
-        const zoneName = module.stringToNewUTF8(zone.name ?? '')
-        module._rl_set_time_zone(zone.standardOffsetSeconds, zoneName)
-        module._rl_free(zoneName)
+        withTexts(module, [zone.name ?? ''], (zoneName) => module._rl_set_time_zone(zone.standardOffsetSeconds, zoneName))
       }
     }
     for (const [key, value] of options) {
-      const k = module.stringToNewUTF8(key)
-      const v = module.stringToNewUTF8(value)
-      const taken = module._rl_set_option(k, v)
-      module._rl_free(k)
-      module._rl_free(v)
+      const taken = withTexts(module, [key, value], (k, v) => module._rl_set_option(k, v))
       if (!taken) throw new Error(`the host has no room left for the option ${key}`)
     }
     if (!module._rl_init()) throw new Error('the core refused to start')
 
-    let swapAfterLoad = null
-    if (startDisc && startDisc.index > 0) {
-      const discPath = module.stringToNewUTF8(`${GAME_DIR}/${startDisc.file}`)
-      if (!module._rl_disc_set_initial(startDisc.index, discPath)) swapAfterLoad = startDisc.index
-      module._rl_free(discPath)
+    const starts = startDisc && startDisc.index > 0 ? startDisc.index : null
+    if (starts !== null) {
+      withTexts(module, [`${GAME_DIR}/${startDisc.file}`], (disc) => module._rl_disc_set_initial(starts, disc))
     }
 
     // The core says, per kind of file, whether it wants the bytes or the file.
     const path = `${GAME_DIR}/${name}`
-    const pathPointer = module.stringToNewUTF8(path)
-    let loaded
-    if (module._rl_content_needs_file(pathPointer)) {
-      module.FS.writeFile(path, game, { canOwn: true })
-      loaded = module._rl_load_game(0, 0, pathPointer)
-    } else {
-      const data = module._rl_alloc(game.length)
+    const loaded = withTexts(module, [path], (pathPointer) => {
+      if (module._rl_content_needs_file(pathPointer)) {
+        module.FS.writeFile(path, game, { canOwn: true })
+        return module._rl_load_game(0, 0, pathPointer)
+      }
+      const data = room(module, game.length)
       module.HEAPU8.set(game, data)
-      loaded = module._rl_load_game(data, game.length, pathPointer)
-    }
+      return module._rl_load_game(data, game.length, pathPointer)
+    })
     if (!loaded) {
       const shown = messageOf(module)
       throw new Error(`the core refused the game ${name}${shown ? `: ${shown}` : ''}`)
     }
     const core = new HostedCore(module, { drawFramesRunAgain })
-    if (swapAfterLoad !== null) core.swapDisc(swapAfterLoad)
+    if (starts !== null && core.disc !== starts && !core.swapDisc(starts)) {
+      core.unload()
+      throw new Error(`the core did not take disc ${starts + 1} of the game ${name}`)
+    }
     return core
   }
 
   constructor(module, { drawFramesRunAgain = false } = {}) {
     this.module = module
     this.drawFramesRunAgain = drawFramesRunAgain
+    /** The last frame was run again and drawn for the core alone: nobody is to show it. */
+    this.drawnForTheCore = false
     this.queue = new Float32Array(AUDIO_QUEUE_SAMPLES)
     this.queueStart = 0
     this.queueLength = 0
@@ -269,6 +286,7 @@ export class HostedCore {
   /** Runs one frame and queues its samples. */
   runFrame() {
     const m = this.module
+    this.drawnForTheCore = false
     m._rl_run_frame()
     const frames = m._rl_audio_frames()
     if (frames > 0) this.#queueSamples(m._rl_audio_data(), frames * 2)
@@ -280,6 +298,7 @@ export class HostedCore {
    */
   runFrameHeadless() {
     // Told it is a replay either way; drawn only where the core needs it.
+    this.drawnForTheCore = this.drawFramesRunAgain
     if (this.drawFramesRunAgain) this.module._rl_run_frame_as(1, PHASES.replay)
     else this.module._rl_run_frame_headless()
   }
@@ -293,6 +312,7 @@ export class HostedCore {
   runFrameAs({ present = true, phase = 'retained' } = {}) {
     const m = this.module
     if (!(phase in PHASES)) throw new Error(`no such phase: ${phase}`)
+    this.drawnForTheCore = false
     m._rl_run_frame_as(present ? 1 : 0, PHASES[phase])
     if (!present) return
     const frames = m._rl_audio_frames()
@@ -319,15 +339,21 @@ export class HostedCore {
 
   // ---- picture -----------------------------------------------------------
 
-  /** Where the last picture is in the module's memory: 8-bit RGBA, no padding. */
+  /**
+   * The last picture: its size, whether the last frame brought it (`fresh`),
+   * and where it is in the module's memory, 8-bit RGBA with no padding.
+   * `pointer` and `length` are 0 for one that is not there: before the game's
+   * first, or drawn with the graphics card and left on the canvas.
+   */
   get picture() {
     const m = this.module
     const width = m._rl_video_width()
     const height = m._rl_video_height()
-    return { pointer: m._rl_video_data(), length: width * height * 4, width, height, fresh: !!m._rl_video_fresh() }
+    const pointer = m._rl_video_data()
+    return { pointer, length: pointer ? width * height * 4 : 0, width, height, fresh: !this.drawnForTheCore && !!m._rl_video_fresh() }
   }
 
-  /** A view of the last picture, valid until the next frame runs. */
+  /** A view of the last picture, valid until the next frame runs; empty for one that is not in memory. */
   pictureBytes() {
     const { pointer, length } = this.picture
     return this.module.HEAPU8.subarray(pointer, pointer + length)
@@ -436,7 +462,8 @@ export class HostedCore {
   saveState() {
     const m = this.module
     const size = m._rl_state_size()
-    const at = m._rl_alloc(size)
+    if (!size) throw new Error('the core keeps no state')
+    const at = room(m, size)
     const ok = m._rl_state_save(at, size)
     const bytes = m.HEAPU8.slice(at, at + size)
     m._rl_free(at)
@@ -448,7 +475,7 @@ export class HostedCore {
   loadState(bytes) {
     const state = unwrapState(bytes)
     const m = this.module
-    const at = m._rl_alloc(state.length)
+    const at = room(m, state.length)
     m.HEAPU8.set(state, at)
     const ok = m._rl_state_load(at, state.length)
     m._rl_free(at)
@@ -462,7 +489,7 @@ export class HostedCore {
    */
   stateHash() {
     const m = this.module
-    if (!this.hashAt) this.hashAt = m._rl_alloc(8)
+    if (!this.hashAt) this.hashAt = room(m, 8)
     if (!m._rl_state_hash(this.hashAt)) throw new Error('the core could not summarise its state')
     const view = new DataView(m.HEAPU8.buffer, this.hashAt, 8)
     return (BigInt(view.getUint32(4, true)) << 32n) | BigInt(view.getUint32(0, true))
@@ -523,7 +550,7 @@ export class HostedCore {
 
   #withBuffer(length, use) {
     const m = this.module
-    const at = m._rl_alloc(Math.max(1, length))
+    const at = room(m, Math.max(1, length))
     try {
       return use(at)
     } finally {
@@ -610,7 +637,7 @@ export class HostedCore {
   /** A register's value as a BigInt, or null when it holds none now. */
   readRegister(cpu, reg) {
     const m = this.module
-    if (!this.halvesAt) this.halvesAt = m._rl_alloc(8)
+    if (!this.halvesAt) this.halvesAt = room(m, 8)
     if (!m._rl_debug_register_read(cpu, reg, this.halvesAt)) return null
     const view = new DataView(m.HEAPU8.buffer, this.halvesAt, 8)
     return (BigInt(view.getUint32(4, true)) << 32n) | BigInt(view.getUint32(0, true))
@@ -663,6 +690,7 @@ export class HostedCore {
   debugRun(mode, { cpu = 0, budget = 0 } = {}) {
     const m = this.module
     if (!(mode in EXEC_MODES)) throw new Error(`no such mode: ${mode}`)
+    this.drawnForTheCore = false
     const code = m._rl_debug_run(EXEC_MODES[mode], cpu, budget)
     if (code === 0) throw new Error('the core runs in no pieces smaller than a frame')
     const reason = EXEC_REASONS[code] ?? 'error'
@@ -867,13 +895,7 @@ export class HostedCore {
   }
 
   setOption(key, value) {
-    const m = this.module
-    const k = m.stringToNewUTF8(key)
-    const v = m.stringToNewUTF8(value)
-    const ok = m._rl_set_option(k, v)
-    m._rl_free(k)
-    m._rl_free(v)
-    return !!ok
+    return !!withTexts(this.module, [key, value], (k, v) => this.module._rl_set_option(k, v))
   }
 
   /** Every request the core made of the host, with how it was answered. */

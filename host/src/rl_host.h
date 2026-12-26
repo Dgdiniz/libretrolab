@@ -1,11 +1,14 @@
 /*
- * rl_host: a small libretro frontend that is linked into one core.
+ * rl_host: the layer that is linked into a module with one libretro core and
+ * answers it, for the program that runs the module.
  *
  * It answers the calls a libretro core makes of its frontend (video, audio,
- * input, environment requests) and offers the embedding program a short list
- * of plain C functions in their place: load a game, run one frame, where the
- * picture and the samples are, set the buttons, save and load state. One
- * module holds one core and one game; a second instance is a second module.
+ * input, environment requests) and offers the embedding program, which is the
+ * frontend, a short list of plain C functions in their place: load a game,
+ * run one frame, where the picture and the samples are, set the buttons, save
+ * and load state. One module holds one core and one game; a second instance
+ * is a second module. spec/core.md goes through them in the order a program
+ * needs them.
  *
  * Every function is safe to call from the thread that owns the module and
  * from that thread only. None of them blocks.
@@ -71,10 +74,11 @@ void rl_free(void *pointer);
 void rl_run_frame(void);
 
 /* Runs exactly one frame whose picture and sound nobody will look at: the
- * core is told so and the host converts and queues nothing. The machine ends
- * in the same state as after rl_run_frame. The core is also told the frame
- * is one it ran before, run again with corrected input, which is what
- * rollback does. */
+ * core is told so and the host converts and queues nothing. The machine is to
+ * end as after rl_run_frame, which is the core's to keep: one whose picture
+ * is part of its machine has to be run with rl_run_frame_as(1, 1), and the
+ * determinism test tells. The core is also told the frame is one it ran
+ * before, run again with corrected input, which is what rollback does. */
 void rl_run_frame_headless(void);
 
 /* Runs exactly one frame, saying both things apart: `present` is 1 when the
@@ -131,8 +135,8 @@ void rl_set_pointer(int x, int y, int down);
 
 /* The last frame the core presented, as 8-bit RGBA in memory order, rows of
  * rl_video_width() pixels with no padding. Valid until the next frame runs.
- * A core that draws with the graphics card leaves its picture on the canvas
- * instead (see rl_gpu_set_readback). */
+ * NULL before the game's first, and for a picture drawn with the graphics
+ * card, which is left on the canvas instead (see rl_gpu_set_readback). */
 const uint8_t *rl_video_data(void);
 unsigned rl_video_width(void);
 unsigned rl_video_height(void);
@@ -150,7 +154,8 @@ int rl_pixel_format(void);
  * rl_load_game; the string is copied. Without this call, and in a module
  * linked without the graphics support (RL_HOST_GPU), a core asking for a
  * context is refused: it then draws in software, or not at all. Returns 1
- * when the module can offer one. */
+ * when the module can offer one, and 0 for another canvas once a core has
+ * drawn on one: a context stays on its canvas. */
 int rl_gpu_offer(const char *target);
 
 /* 1 when the core draws with the context it was offered. Valid after
@@ -159,8 +164,8 @@ int rl_gpu_active(void);
 
 /* While the core draws with the context, each picture it presents is copied
  * to the canvas, which then holds rl_video_width() by rl_video_height()
- * pixels, right side up, until the next frame runs; rl_video_data is not
- * written. With 1, the picture is also read back into memory, where
+ * pixels, right side up, until the next frame runs; rl_video_data gives
+ * NULL. With 1, the picture is also read back into memory, where
  * rl_video_data finds it as it would for a core that draws in software: it
  * costs a read from the graphics card every frame, and is what a test that
  * compares pictures uses. 0 by default. */
@@ -168,7 +173,8 @@ void rl_gpu_set_readback(int enabled);
 
 /* 1 while the browser has taken the context away. Frames still run, and
  * nothing is drawn. When the browser gives it back, the next frame first
- * asks the core to rebuild what it had on the card. */
+ * asks the core to rebuild what it had on the card; where the card gives no
+ * room to draw in any more, the game ends (rl_ended). */
 int rl_gpu_lost(void);
 
 /* How many times the context came back after being lost. */
@@ -202,6 +208,8 @@ const char *rl_valid_extensions(void);
 int rl_need_fullpath(void);
 double rl_fps(void);
 double rl_sample_rate(void);
+/* The usual size of the picture, and of the largest one the core presents, as
+ * they are shown: a picture the host turns has its width and height turned. */
 unsigned rl_base_width(void);
 unsigned rl_base_height(void);
 unsigned rl_max_width(void);
@@ -248,10 +256,10 @@ void rl_set_fast_savestates(int enabled);
 /* The time the game is loaded at, for a core that emulates a clock: seconds
  * since 1970-01-01 UTC (a double holds whole seconds exactly), nanoseconds
  * past them, and how many seconds east of UTC the emulated local clock is.
- * Call before rl_load_game. Two instances given the same start time start
- * with the same clock. Without this call the core is refused a calendar
- * clock and does what it did before frontends offered one, which for most
- * cores is to read the computer's. */
+ * Call before rl_init: a core may ask for the clock as it starts. Two
+ * instances given the same start time start with the same clock. Without this
+ * call the core is refused a calendar clock and does what it did before
+ * frontends offered one, which for most cores is to read the computer's. */
 void rl_set_start_time(double seconds, int32_t nanoseconds, int32_t utc_offset);
 
 /* 1 to hold the clock: the core is refused the current time and advances the
@@ -272,7 +280,10 @@ const char *rl_option_key(unsigned index);
 /* The definition as the core gave it: "Description; first|second|third". */
 const char *rl_option_spec(unsigned index);
 const char *rl_option_value(unsigned index);
-/* Returns 1 when the key exists. The core sees the change on its next frame. */
+/* Sets an option, before rl_init too: the value of a key the core has not
+ * declared is kept, and is the option's once it does. A core that runs sees
+ * the change when it next asks. Returns 1, and 0 with no key or no value, or
+ * when the host has no room for another key. */
 int rl_set_option(const char *key, const char *value);
 
 /* ---- discs ------------------------------------------------------------- */
@@ -288,14 +299,15 @@ int rl_disc_index(void);
 int rl_disc_ejected(void);
 /* Puts disc `index` (from 0) in the drive as a player does: the tray opens,
  * the disc changes, the tray closes. A loaded game only. Returns 1 when the
- * core took the disc. */
+ * core took the disc; with 0 the drive is as it was. */
 int rl_disc_swap(unsigned index);
 /* 1 when the core can be told, before its game loads, the disc to start on. */
 int rl_disc_can_start_on(void);
 /* Names the disc the next rl_load_game starts on: its index (from 0) and its
  * path, which the core checks against the playlist. Returns 1 when the core
  * can take it; with 0, the embedding program swaps once the game is loaded.
- * The path is copied. */
+ * A core may start on its first disc all the same, when the path is not the
+ * playlist's: rl_disc_index says which one is in. The path is copied. */
 int rl_disc_set_initial(unsigned index, const char *path);
 
 /* ---- the debugger ------------------------------------------------------
@@ -444,13 +456,16 @@ unsigned rl_debug_frame_kind(unsigned index);
 
 /* ---- what the core asked of the host ----------------------------------- */
 
+/* Each request the core made, once: its number (RETRO_ENVIRONMENT_), how many
+ * times it came, and how the host answered it the first time. */
 unsigned rl_env_count(void);
 unsigned rl_env_command(unsigned index);
 unsigned rl_env_calls(unsigned index);
 int rl_env_result(unsigned index);
 
 /* The last message the core asked the frontend to show since the last frame
- * started, or as its game loaded; NULL when it asked for none. */
+ * started, or as its game loaded; NULL when it asked for none. What it said of
+ * a game it refused, or as one went, is there until the next one loads. */
 const char *rl_last_message(void);
 
 /* 1 once the core asked for its game to be ended

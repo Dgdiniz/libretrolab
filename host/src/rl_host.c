@@ -1,6 +1,7 @@
 /*
- * rl_host: a small libretro frontend that is linked into one core.
- * See rl_host.h for what it offers.
+ * rl_host: the layer that is linked into a module with one libretro core and
+ * answers it, for the program that runs the module. See rl_host.h for what it
+ * offers.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -94,6 +95,8 @@ static struct {
    /* picture */
    uint32_t *frame;
    size_t frame_capacity; /* in pixels */
+   bool frame_held; /* the last picture is in `frame`: one drawn with the
+                     * card is only on the canvas, unless it is read back */
    unsigned frame_width;
    unsigned frame_height;
    bool frame_fresh;
@@ -224,6 +227,7 @@ static struct {
    char *system_dir;
    char *save_dir;
    char *message;
+   bool message_spent; /* its game was refused, or went: the next one to load drops it */
    bool ended; /* the core asked for its game to be ended */
    int log_level;
 } host = { .pixel_format = RETRO_PIXEL_FORMAT_0RGB1555, .log_level = RETRO_LOG_WARN };
@@ -249,6 +253,15 @@ static void replace_string(char **slot, const char *text)
 {
    free(*slot);
    *slot = copy_string(text);
+}
+
+/* What was said of a game that was refused, or that went. */
+static void drop_spent_message(void)
+{
+   if (!host.message_spent)
+      return;
+   replace_string(&host.message, NULL);
+   host.message_spent = false;
 }
 
 /* ---- the request log ---------------------------------------------------- */
@@ -463,10 +476,31 @@ static bool unturned_room(unsigned width, unsigned height)
    return true;
 }
 
-/* Whether the picture is shown on its side: a quarter or three quarter turns. */
+/* Whether the turns the core asked for lay the picture on its side: a quarter
+ * or three quarter turns. */
 static bool turned_sideways(void)
 {
    return (host.rotation & 1) != 0;
+}
+
+/* Whether the picture is handed that way. One drawn with the graphics card is
+ * handed as it is drawn. */
+static bool shown_sideways(void)
+{
+   return turned_sideways() && !host.gpu.active;
+}
+
+/* A size or a shape the core changes while its game runs. libretro keeps the
+ * largest size as it was; a core that names a larger one all the same is
+ * believed, since its pictures would not fit the old one. */
+static void take_geometry(const struct retro_game_geometry *given)
+{
+   unsigned width = host.av.geometry.max_width, height = host.av.geometry.max_height;
+   host.av.geometry = *given;
+   if (host.av.geometry.max_width < width)
+      host.av.geometry.max_width = width;
+   if (host.av.geometry.max_height < height)
+      host.av.geometry.max_height = height;
 }
 
 /* Turns a converted picture of width by height pixels by the quarter turns
@@ -660,6 +694,7 @@ static void gpu_present(unsigned width, unsigned height)
 {
    GLint draw = 0, read = 0;
    GLboolean scissor;
+   bool read_back;
    /* The canvas's first row is its bottom one. The core's first row is its
     * bottom one too when it draws with the bottom left origin. */
    bool bottom_first = host.gpu.core.bottom_left_origin;
@@ -688,7 +723,8 @@ static void gpu_present(unsigned width, unsigned height)
                      0, bottom_first ? 0 : (GLint)height, (GLint)width, bottom_first ? (GLint)height : 0,
                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-   if (host.gpu.readback && frame_room(width, height)) {
+   read_back = host.gpu.readback && frame_room(width, height);
+   if (read_back) {
       GLint pack = 0, alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
       glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
       glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
@@ -723,6 +759,7 @@ static void gpu_present(unsigned width, unsigned height)
       glEnable(GL_SCISSOR_TEST);
    host.frame_width = width;
    host.frame_height = height;
+   host.frame_held = read_back;
    host.frame_fresh = true;
 }
 
@@ -745,14 +782,33 @@ static bool on_gpu_restored(int type, const void *reserved, void *user)
    host.gpu.restored = true;
    return true;
 }
+
+/* The browser gave the context back with nothing on the card: the host's
+ * target went with the old one, and the extensions a context turned on are
+ * off again. */
+static void gpu_renew(void)
+{
+   host.gpu.restored = false;
+   host.gpu.restores++;
+   EM_ASM({
+      var context = GL.contexts[$0];
+      if (context) {
+         context.initExtensionsDone = false;
+         GL.initExtensions(context);
+      }
+   }, host.gpu.context);
+   host.gpu.target_framebuffer = 0;
+   host.gpu.target_color = 0;
+   host.gpu.target_depth = 0;
+}
 #endif
 
 static bool gpu_accept(struct retro_hw_render_callback *cb)
 {
 #ifdef RL_GPU
    EmscriptenWebGLContextAttributes attributes;
-   bool es3 = cb->context_type == RETRO_HW_CONTEXT_OPENGLES3
-      || (cb->context_type == RETRO_HW_CONTEXT_OPENGLES_VERSION && cb->version_major == 3 && cb->version_minor == 0);
+   bool es3 = cb && (cb->context_type == RETRO_HW_CONTEXT_OPENGLES3
+      || (cb->context_type == RETRO_HW_CONTEXT_OPENGLES_VERSION && cb->version_major == 3 && cb->version_minor == 0));
    if (!host.gpu.target || !es3 || host.game_loaded)
       return false;
    if (!host.gpu.context) {
@@ -778,8 +834,11 @@ static bool gpu_accept(struct retro_hw_render_callback *cb)
       emscripten_set_webglcontextlost_callback(host.gpu.target, NULL, false, on_gpu_lost);
       emscripten_set_webglcontextrestored_callback(host.gpu.target, NULL, false, on_gpu_restored);
    }
-   if (emscripten_webgl_make_context_current(host.gpu.context) != EMSCRIPTEN_RESULT_SUCCESS)
+   /* Taken away since an earlier game had it, and not given back yet. */
+   if (host.gpu.lost || emscripten_webgl_make_context_current(host.gpu.context) != EMSCRIPTEN_RESULT_SUCCESS)
       return false;
+   if (host.gpu.restored)
+      gpu_renew();
    cb->get_current_framebuffer = on_gpu_framebuffer;
    cb->get_proc_address = on_gpu_proc_address;
    host.gpu.core = *cb;
@@ -792,8 +851,10 @@ static bool gpu_accept(struct retro_hw_render_callback *cb)
 }
 
 /* Once the game is loaded: the target, and the core's own objects on the
- * card. libretro has a core build those only when context_reset is called. */
-static void gpu_start(void)
+ * card. libretro has a core build those only when context_reset is called.
+ * False when the card holds no target of the size the core asks for: the core
+ * is told of no context then, and has nothing to draw with. */
+static bool gpu_start(void)
 {
 #ifdef RL_GPU
    host.gpu.target_width = 0;
@@ -802,44 +863,30 @@ static void gpu_start(void)
    host.gpu.canvas_height = 0;
    if (!gpu_target_room(host.av.geometry.max_width > host.av.geometry.base_width ? host.av.geometry.max_width : host.av.geometry.base_width,
                         host.av.geometry.max_height > host.av.geometry.base_height ? host.av.geometry.max_height : host.av.geometry.base_height))
-      return;
+      return false;
    if (host.gpu.core.context_reset)
       host.gpu.core.context_reset();
 #endif
+   return true;
 }
 
 #ifdef RL_GPU
-/* The browser gave the context back with nothing on the card: the core's
- * objects and the host's target went with the old one. */
+/* The context came back: the core's objects went with the old one, and it
+ * builds them again. With no target to draw into its game cannot go on. */
 static void gpu_rebuild(void)
 {
-   host.gpu.restored = false;
-   host.gpu.restores++;
    if (host.gpu.core.context_destroy)
       host.gpu.core.context_destroy();
-   /* The extensions a context turned on are off again in a context given
-    * back. */
-   EM_ASM({
-      var context = GL.contexts[$0];
-      if (context) {
-         context.initExtensionsDone = false;
-         GL.initExtensions(context);
-      }
-   }, host.gpu.context);
-   host.gpu.target_framebuffer = 0;
-   host.gpu.target_color = 0;
-   host.gpu.target_depth = 0;
-   gpu_start();
+   gpu_renew();
+   if (!gpu_start())
+      host.ended = true;
 }
 #endif
 
-static void gpu_stop(void)
+/* The core draws with the card no more, and the target goes. */
+static void gpu_forget(void)
 {
 #ifdef RL_GPU
-   if (!host.gpu.active)
-      return;
-   if (host.gpu.core.context_destroy)
-      host.gpu.core.context_destroy();
    if (!host.gpu.lost) {
       if (host.gpu.target_framebuffer)
          glDeleteFramebuffers(1, &host.gpu.target_framebuffer);
@@ -853,10 +900,19 @@ static void gpu_stop(void)
    host.gpu.target_depth = 0;
    host.gpu.target_width = 0;
    host.gpu.target_height = 0;
-   host.gpu.restored = false;
 #endif
    host.gpu.active = false;
    memset(&host.gpu.core, 0, sizeof(host.gpu.core));
+}
+
+/* The game goes: the core lets go of what it has on the card first. */
+static void gpu_stop(void)
+{
+   if (!host.gpu.active)
+      return;
+   if (host.gpu.core.context_destroy)
+      host.gpu.core.context_destroy();
+   gpu_forget();
 }
 
 static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
@@ -894,7 +950,11 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_GET_VARIABLE: {
          struct retro_variable *variable = (struct retro_variable *)data;
-         struct rl_option *option = variable->key ? find_option(variable->key) : NULL;
+         struct rl_option *option;
+         /* With no variable the core only asks whether the host has options. */
+         if (!variable)
+            return ANSWERED(command);
+         option = variable->key ? find_option(variable->key) : NULL;
          variable->value = option ? option->value : NULL;
          return option ? ANSWERED(command) : DECLINED(command);
       }
@@ -922,7 +982,8 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       /* Bit 0: the picture is wanted. Bit 1: the sound is wanted. Bit 2: the
        * states are short-lived. */
       case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
-         *(int *)data = (host.presenting ? 3 : 0) | (host.fast_savestates ? 4 : 0);
+         if (data)
+            *(int *)data = (host.presenting ? 3 : 0) | (host.fast_savestates ? 4 : 0);
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
          *(bool *)data = false;
@@ -955,12 +1016,14 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          host.rotation = *(const unsigned *)data & 3;
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_SET_GEOMETRY:
-         host.av.geometry = *(const struct retro_game_geometry *)data;
+         take_geometry((const struct retro_game_geometry *)data);
 #ifdef RL_GPU
          gpu_follow_geometry();
 #endif
          return ANSWERED(command);
       case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+         if (!data)
+            return DECLINED(command);
          host.av = *(const struct retro_system_av_info *)data;
 #ifdef RL_GPU
          gpu_follow_geometry();
@@ -1017,6 +1080,11 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
       {
          const struct retro_disk_control_callback *basic = data;
          memset(&host.disc.core, 0, sizeof(host.disc.core));
+         host.disc.given = basic != NULL;
+         host.disc.extended = false;
+         /* None: the core takes back the one it gave. */
+         if (!basic)
+            return ANSWERED(command);
          host.disc.core.set_eject_state = basic->set_eject_state;
          host.disc.core.get_eject_state = basic->get_eject_state;
          host.disc.core.get_image_index = basic->get_image_index;
@@ -1024,14 +1092,14 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
          host.disc.core.get_num_images = basic->get_num_images;
          host.disc.core.replace_image_index = basic->replace_image_index;
          host.disc.core.add_image_index = basic->add_image_index;
-         host.disc.given = true;
-         host.disc.extended = false;
          return ANSWERED(command);
       }
       case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE:
-         host.disc.core = *(const struct retro_disk_control_ext_callback *)data;
-         host.disc.given = true;
-         host.disc.extended = true;
+         memset(&host.disc.core, 0, sizeof(host.disc.core));
+         if (data)
+            host.disc.core = *(const struct retro_disk_control_ext_callback *)data;
+         host.disc.given = data != NULL;
+         host.disc.extended = data != NULL;
          return ANSWERED(command);
 
       /* The memory a debugger shows, and the door to the core's own
@@ -1174,6 +1242,7 @@ static void RETRO_CALLCONV on_video(const void *data, unsigned width, unsigned h
       host.frame_width = width;
       host.frame_height = height;
    }
+   host.frame_held = true;
    host.frame_fresh = true;
 }
 
@@ -1298,6 +1367,7 @@ RL_API int rl_init(void)
       return 1;
    if (retro_api_version() != RETRO_API_VERSION)
       return 0;
+   drop_spent_message();
    retro_set_environment(on_environment);
    retro_set_video_refresh(on_video);
    retro_set_audio_sample(on_audio_sample);
@@ -1329,6 +1399,13 @@ static void forget_game(void)
    host.mouse_next.vertical = host.mouse_next.horizontal = 0;
    host.pointer_next.down = false;
    host.ended = false;
+   /* Its last picture goes with it. What was said of it is still to be read,
+    * and goes as another game loads. */
+   host.frame_width = 0;
+   host.frame_height = 0;
+   host.frame_held = false;
+   host.frame_fresh = false;
+   host.message_spent = true;
    debug_forget_game();
 }
 
@@ -1362,6 +1439,7 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
       free(data);
       return 0;
    }
+   drop_spent_message();
    host.game_data = data;
    host.game_path = copy_string(path);
    split_path(path, &host.game_dir, &host.game_name, &host.game_extension);
@@ -1392,15 +1470,19 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
    if (!retro_load_game(&game)) {
       /* A core that asked for a context and then gave up the game never got
        * to build anything on the card. */
-      host.gpu.active = false;
-      memset(&host.gpu.core, 0, sizeof(host.gpu.core));
+      gpu_forget();
       forget_game();
       return 0;
    }
    memset(&host.av, 0, sizeof(host.av));
    retro_get_system_av_info(&host.av);
-   if (host.gpu.active)
-      gpu_start();
+   if (host.gpu.active && !gpu_start()) {
+      /* Nor did one whose pictures are larger than the card draws. */
+      gpu_forget();
+      retro_unload_game();
+      forget_game();
+      return 0;
+   }
    /* A core that draws with the card may start its game only once it has
     * one, in its context_reset, after it took the game: what it finds wrong
     * then it can only say by asking for the end. */
@@ -1446,6 +1528,10 @@ RL_API void rl_deinit(void)
    memset(&host.disc, 0, sizeof(host.disc));
    host.keyboard_event = NULL;
    host.debug.get_proc_address = NULL;
+   /* What a core says as it starts, it says again when it starts again. */
+   host.pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
+   while (host.content_count)
+      replace_string(&host.content[--host.content_count].extensions, NULL);
 }
 
 RL_API void rl_reset(void)
@@ -1502,7 +1588,7 @@ static void begin_frame(bool presenting, enum retro_execution_phase phase)
 {
    replace_string(&host.message, NULL);
 #ifdef RL_GPU
-   if (host.gpu.restored)
+   if (host.gpu.restored && host.gpu.active)
       gpu_rebuild();
 #endif
    memcpy(host.input_latched, host.input_next, sizeof(host.input_latched));
@@ -1656,7 +1742,7 @@ RL_API void rl_set_pointer(int x, int y, int down)
 
 RL_API const uint8_t *rl_video_data(void)
 {
-   return (const uint8_t *)host.frame;
+   return host.frame_held ? (const uint8_t *)host.frame : NULL;
 }
 
 RL_API unsigned rl_video_width(void)
@@ -1685,6 +1771,9 @@ RL_API int rl_gpu_offer(const char *target)
 {
 #ifdef RL_GPU
    if (!target || !*target || host.game_loaded)
+      return 0;
+   /* A context stays on its canvas. */
+   if (host.gpu.context && strcmp(target, host.gpu.target) != 0)
       return 0;
    replace_string(&host.gpu.target, target);
    return host.gpu.target ? 1 : 0;
@@ -1775,26 +1864,26 @@ RL_API double rl_sample_rate(void)
    return host.av.timing.sample_rate;
 }
 
+/* The usual picture and the largest, as they are shown: turned on its side, a
+ * picture's width is the core's height. */
 RL_API unsigned rl_base_width(void)
 {
-   return host.av.geometry.base_width;
+   return shown_sideways() ? host.av.geometry.base_height : host.av.geometry.base_width;
 }
 
 RL_API unsigned rl_base_height(void)
 {
-   return host.av.geometry.base_height;
+   return shown_sideways() ? host.av.geometry.base_width : host.av.geometry.base_height;
 }
 
-/* The largest picture as it is shown: turned on its side, its width is the
- * core's height. */
 RL_API unsigned rl_max_width(void)
 {
-   return turned_sideways() ? host.av.geometry.max_height : host.av.geometry.max_width;
+   return shown_sideways() ? host.av.geometry.max_height : host.av.geometry.max_width;
 }
 
 RL_API unsigned rl_max_height(void)
 {
-   return turned_sideways() ? host.av.geometry.max_width : host.av.geometry.max_height;
+   return shown_sideways() ? host.av.geometry.max_width : host.av.geometry.max_height;
 }
 
 /* The shape of the picture as it is shown. A core that asks for a turn
@@ -1841,7 +1930,7 @@ RL_API int rl_state_save(void *buffer, size_t size)
  * frame starts there: a frame stopped in the middle is not resumed. */
 RL_API int rl_state_load(const void *buffer, size_t size)
 {
-   if (!host.game_loaded || !state_allowed() || !retro_unserialize(buffer, size))
+   if (!host.game_loaded || !buffer || !state_allowed() || !retro_unserialize(buffer, size))
       return 0;
    host.debug.mid_frame = false;
    return 1;
@@ -2675,7 +2764,10 @@ RL_API const char *rl_option_value(unsigned index)
 
 RL_API int rl_set_option(const char *key, const char *value)
 {
-   struct rl_option *option = find_option(key);
+   struct rl_option *option;
+   if (!key || !value)
+      return 0;
+   option = find_option(key);
    if (!option) {
       /* Set before the core declared it: kept, and honoured when it does. */
       if (host.option_count == RL_MAX_OPTIONS)
@@ -2716,15 +2808,19 @@ RL_API int rl_disc_ejected(void)
 RL_API int rl_disc_swap(unsigned index)
 {
    struct retro_disk_control_ext_callback *core = &host.disc.core;
+   bool was_open;
    if (!host.game_loaded || !host.disc.given || !core->set_eject_state || !core->set_image_index)
       return 0;
    if (core->get_num_images && index >= core->get_num_images())
       return 0;
    /* As a player does it: the tray opens, the disc changes, the tray closes. */
-   if (!(core->get_eject_state && core->get_eject_state()) && !core->set_eject_state(true))
+   was_open = core->get_eject_state && core->get_eject_state();
+   if (!was_open && !core->set_eject_state(true))
       return 0;
    if (!core->set_image_index(index)) {
-      core->set_eject_state(false);
+      /* Refused: the tray is left as it was. */
+      if (!was_open)
+         core->set_eject_state(false);
       return 0;
    }
    return core->set_eject_state(false) ? 1 : 0;

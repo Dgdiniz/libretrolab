@@ -2,7 +2,7 @@
 //
 // usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3]
 //          [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states]
-//          [--draw-again] [--hold <button>]...
+//          [--draw-again] [--hold <button>]... [--sabotage]
 //          [--system <file>]... [--option key=value]... [--json <report.json>]
 //
 // --system places a file in the core's system directory (a BIOS the core
@@ -31,9 +31,11 @@
 // thrown away): for a core in which skipping the picture changes the machine,
 // which the test shows as states that differ with pictures that agree.
 //
-// --sabotage runs one frame again with a wrong input and leaves it so. The
-// test must then fail: it is how to know that the game reacts to the late
-// player and that a wrong frame is caught.
+// --sabotage runs one frame again with a wrong input, at the 41st rollback of
+// each match, and leaves it so. The test must then fail: it is how to know
+// that the game reacts to the late player and that a wrong frame is caught. A
+// match with fewer rollbacks sabotages nothing, and the tool says so and ends
+// with 2.
 //
 // Every instance of a match starts from the state the first one had before
 // its first frame, as the two sides of a netplay session start from one
@@ -54,31 +56,30 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { HostedCore } from '../host/web/hosted-core.mjs'
+import { commandLineOf } from './command-line.mjs'
 
-const args = process.argv.slice(2)
-const VALUED = new Set(['--frames', '--seeds', '--max-lag', '--checkpoint', '--window', '--late-port', '--json', '--system', '--option', '--hold'])
-const positional = args.filter((a, i) => !a.startsWith('--') && !VALUED.has(args[i - 1]))
-const every = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []))
-const option = (name, fallback) => {
-  const at = args.indexOf(`--${name}`)
-  return at >= 0 ? args[at + 1] : fallback
-}
-if (positional.length < 2) {
-  console.error('usage: node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3] [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states] [--draw-again] [--hold <button>]... [--json <report.json>]')
-  process.exit(2)
-}
-const [modulePath, gamePath] = positional.map((p) => resolve(p))
-const FRAMES = Number(option('frames', '6000'))
-const SEEDS = option('seeds', '1,2,3').split(',').map(Number)
-const MAX_LAG = Number(option('max-lag', '6'))
-const CHECKPOINT = Number(option('checkpoint', '300'))
-const WINDOW = Number(option('window', '60'))
-const LATE_PORT = Number(option('late-port', '1'))
-const SHORT_LIVED = !args.includes('--kept-states')
-const SABOTAGE = args.includes('--sabotage')
+const line = commandLineOf(
+  'node determinism.mjs <module.mjs> <game file> [--frames N] [--seeds 1,2,3] [--max-lag F] [--checkpoint F] [--window F] [--late-port P] [--kept-states] [--draw-again] [--hold <button>]... [--sabotage] [--system <file>]... [--option key=value]... [--json <report.json>]',
+  2,
+  {
+    valued: ['frames', 'seeds', 'max-lag', 'checkpoint', 'window', 'late-port', 'json', 'system', 'option', 'hold'],
+    said: ['kept-states', 'draw-again', 'sabotage'],
+  },
+)
+const [modulePath, gamePath] = line.files.map((p) => resolve(p))
+const FRAMES = Number(line.value('frames', '6000'))
+const SEEDS = line.value('seeds', '1,2,3').split(',').map(Number)
+const MAX_LAG = Number(line.value('max-lag', '6'))
+const CHECKPOINT = Number(line.value('checkpoint', '300'))
+const WINDOW = Number(line.value('window', '60'))
+const LATE_PORT = Number(line.value('late-port', '1'))
+const SHORT_LIVED = !line.has('kept-states')
+const SABOTAGE = line.has('sabotage')
+/** The rollbacks before the one that --sabotage spoils. */
+const BEFORE_SABOTAGE = 40
 // Frames run again are drawn too, and their picture thrown away here: for a
 // core in which skipping the picture changes the machine.
-const DRAW_AGAIN = args.includes('--draw-again')
+const DRAW_AGAIN = line.has('draw-again')
 const runAgain = (core) => {
   if (!DRAW_AGAIN) return core.runFrameHeadless()
   core.runFrameAs({ present: true, phase: 'replay' })
@@ -86,8 +87,8 @@ const runAgain = (core) => {
 }
 
 const game = readFileSync(gamePath)
-const systemFiles = Object.fromEntries(every('system').map((path) => [basename(path), readFileSync(resolve(path))]))
-const coreOptions = every('option').map((pair) => pair.split('='))
+const systemFiles = Object.fromEntries(line.every('system').map((path) => [basename(path), readFileSync(resolve(path))]))
+const coreOptions = line.pairs('option')
 const { default: createModule } = await import(pathToFileURL(modulePath).href)
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
@@ -106,7 +107,7 @@ function generator(seed) {
 // and the buttons --hold adds.
 const EXTRA_BUTTONS = { select: 1 << 2, l: 1 << 10, r: 1 << 11, l2: 1 << 12, r2: 1 << 13, l3: 1 << 14, r3: 1 << 15 }
 const HELD = [1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 0, 1 << 8, 1 << 1, 1 << 9, 1 << 3]
-for (const name of every('hold')) {
+for (const name of line.every('hold')) {
   if (!(name in EXTRA_BUTTONS)) {
     console.error(`--hold takes one of ${Object.keys(EXTRA_BUTTONS).join(', ')}`)
     process.exit(2)
@@ -152,13 +153,18 @@ async function bootAlone(clock = SESSION_CLOCK) {
   return core
 }
 
+/** Loads a state the core has to take: one it refuses leaves the machine as it was, and what is compared after it says nothing. */
+function load(core, state, what) {
+  if (!core.loadState(state)) throw new Error(`the core refused ${what}`)
+}
+
 /** The state every instance starts from: the first instance's, before its first frame. */
 let start = null
 
 async function boot() {
   const core = await bootAlone()
   if (!start) start = core.saveState()
-  else if (!core.loadState(start)) throw new Error('the core refused the starting state')
+  else load(core, start, 'the starting state')
   return core
 }
 
@@ -212,6 +218,7 @@ async function match(seed) {
     rollbacks: 0,
     framesRunAgain: 0,
     deepest: 0,
+    sabotaged: false,
     stateMismatches: [],
     unstableBytes: [],
     pictureMismatches: [],
@@ -219,11 +226,12 @@ async function match(seed) {
   }
 
   const runAgainFrom = (first, last) => {
-    if (!b.loadState(ring.get(first))) throw new Error(`the core refused the state of frame ${first}`)
+    load(b, ring.get(first), `the state of frame ${first}`)
     for (let frame = first; frame <= last; frame++) {
       used[frame] = two[Math.min(frame, known)]
       ring.set(frame, b.saveState())
-      const wrong = SABOTAGE && result.rollbacks === 40 && frame === first
+      const wrong = SABOTAGE && result.rollbacks === BEFORE_SABOTAGE && frame === first
+      if (wrong) result.sabotaged = true
       resimulate(b, one[frame], wrong ? used[frame] ^ (1 << 4) ^ (1 << 8) : used[frame])
     }
     result.rollbacks++
@@ -251,7 +259,7 @@ async function match(seed) {
       const state = b.saveState()
       if (digest(state) !== reference.states.get(frame)) result.stateMismatches.push(frame)
       // Saved, loaded and saved again: the same bytes.
-      b.loadState(state)
+      load(b, state, `its own state of frame ${frame}`)
       if (digest(b.saveState()) !== digest(state)) result.unstableBytes.push(frame)
     }
 
@@ -308,7 +316,7 @@ async function costs() {
     frameAgainMs: timed(() => { resimulate(core, one[frame], two[frame]); frame++ }, 600),
     stateBytes: state.length,
     saveMs: timed(() => core.saveState(), 300),
-    loadMs: timed(() => core.loadState(state), 300),
+    loadMs: timed(() => load(core, state, 'its own state'), 300),
     sha256Ms: timed(() => digest(state), 100),
     fnv1aMs: timed(() => fnv1a(state), 20),
   }
@@ -354,6 +362,7 @@ async function factoryReset() {
     loaded = m._rl_load_game(0, 0, path)
   } else {
     const data = m._rl_alloc(game.length)
+    if (!data) throw new Error('the module has no room for the game')
     m.HEAPU8.set(game, data)
     loaded = m._rl_load_game(data, game.length, path)
   }
@@ -381,6 +390,10 @@ for (const seed of SEEDS) {
   const ok = result.stateMismatches.length + result.unstableBytes.length + result.pictureMismatches.length + result.soundMismatches.length === 0
   failed ||= !ok
   const first = (list) => (list.length ? `${list.length}, the first at frame ${list[0]}` : 'none')
+  if (SABOTAGE && !result.sabotaged) {
+    console.log(`  seed ${seed}: nothing was sabotaged, the match had ${result.rollbacks} rollbacks and the wrong input goes into the ${BEFORE_SABOTAGE + 1}st: ask for more frames`)
+    continue
+  }
   console.log(
     `  ${ok ? 'ok  ' : 'FAIL'} seed ${seed}: ${result.rollbacks} rollbacks, ${result.framesRunAgain} frames run again, the deepest ${result.deepest}`
     + (ok ? '' : `\n       states that differ: ${first(result.stateMismatches)}; unstable bytes: ${first(result.unstableBytes)}; pictures: ${first(result.pictureMismatches)}; sound: ${first(result.soundMismatches)}`),
@@ -416,7 +429,7 @@ console.log(
 // right after it starts; the side that sends a state then has to load it too.
 const giver = await bootAlone()
 const taker = await bootAlone()
-taker.loadState(giver.saveState())
+load(taker, giver.saveState(), 'the starting state')
 const quiet = new Uint16Array(1)
 let giverStaysAlike = true
 for (let frame = 0; frame < 120 && giverStaysAlike; frame++) {
@@ -431,8 +444,9 @@ console.log(`starting state: the instance that gave it and the one that loaded i
 const says = (value) => (value === null ? 'the core refused the game' : value ? 'the same machine as a fresh instance' : 'NOT the machine a fresh instance has')
 console.log(`reset: the core's reset gives ${says(reset.reset)}; the game taken out and put back gives ${says(reset.gameReloaded)}`)
 
-const jsonPath = option('json', null)
+const jsonPath = line.value('json')
 if (jsonPath) {
   writeFileSync(resolve(jsonPath), `${JSON.stringify({ info, frames: FRAMES, maxLag: MAX_LAG, checkpoint: CHECKPOINT, window: WINDOW, latePort: LATE_PORT, shortLived: SHORT_LIVED, matches, costs: measured, reset, startsAlike, startsAlikeUnclocked, giverStaysAlike }, null, 2)}\n`)
 }
+if (SABOTAGE && matches.some((result) => !result.sabotaged)) process.exit(2)
 process.exit(failed ? 1 : 0)
