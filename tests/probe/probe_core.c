@@ -124,6 +124,9 @@ enum answer {
    ANSWER_CARD_TAKEN,          /* the frontend gives a context of the graphics card */
    ANSWER_CONTEXT_RESETS,      /* times the core was told its context is there */
    ANSWER_CONTEXT_DESTROYS,    /* times it was told the context goes */
+   ANSWER_PORT_DEVICES,        /* what is plugged into ports 0 to 2, plus one each; 0 for never told */
+   ANSWER_PORT_DEVICE_1,
+   ANSWER_PORT_DEVICE_2,
    ANSWER_COUNT
 };
 
@@ -775,7 +778,23 @@ void retro_set_environment(retro_environment_t callback)
       { NULL, NULL },
    };
    static const struct retro_get_proc_address_interface door = { probe_get_proc_address };
+   /* A pad and one with sticks on the first port, an end mark counted among
+    * them as some cores do; a pad alone on the second; and no third. */
+   static const struct retro_controller_description first[] = {
+      { "Pad", RETRO_DEVICE_JOYPAD },
+      { "Pad with sticks", RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1) },
+      { NULL, 0 },
+   };
+   static const struct retro_controller_description second[] = {
+      { "Pad", RETRO_DEVICE_JOYPAD },
+   };
+   static const struct retro_controller_info controllers[] = {
+      { first, 3 },
+      { second, 1 },
+      { NULL, 0 },
+   };
    environment = callback;
+   environment(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)controllers);
    environment(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)variables);
    environment(RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK, (void *)&door);
 }
@@ -860,8 +879,8 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 
 void retro_set_controller_port_device(unsigned port, unsigned device)
 {
-   (void)port;
-   (void)device;
+   if (port < 3)
+      answers.value[ANSWER_PORT_DEVICES + port] = device + 1;
 }
 
 static void reset_processor(void)

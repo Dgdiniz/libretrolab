@@ -161,6 +161,17 @@ static struct {
       int32_t x, y;
       bool down;
    } pointer_next, pointer_latched;
+   /* what is plugged into each port, where the embedding program said; and
+    * the kinds of controller the core offers for one */
+   struct rl_port {
+      bool chosen;
+      unsigned device;
+      struct rl_port_kind {
+         unsigned id;
+         char *name;
+      } *kinds;
+      unsigned kind_count;
+   } ports[RL_MAX_PORTS];
 
    /* the frame in progress */
    bool presenting;
@@ -233,6 +244,7 @@ static struct {
 } host = { .pixel_format = RETRO_PIXEL_FORMAT_0RGB1555, .log_level = RETRO_LOG_WARN };
 
 static void keep_memory_map(const struct retro_memory_map *map);
+static void keep_port_kinds(const struct retro_controller_info *info);
 static void debug_attach(void);
 static void debug_forget_game(void);
 
@@ -1113,10 +1125,15 @@ static bool RETRO_CALLCONV on_environment(unsigned command, void *data)
                : NULL;
          return ANSWERED(command);
 
+      /* The kinds of controller each port takes, for the embedding program
+       * to plug one in (rl_set_port_device). */
+      case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
+         keep_port_kinds((const struct retro_controller_info *)data);
+         return ANSWERED(command);
+
       /* Descriptions the host has no use for yet: accepted, so the core goes
        * on as it would under any frontend. */
       case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
-      case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
       case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
       case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
       case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
@@ -1492,8 +1509,12 @@ RL_API int rl_load_game(void *data, size_t size, const char *path)
       forget_game();
       return 0;
    }
-   for (port = 0; port < 2; port++)
-      retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+   for (port = 0; port < RL_MAX_PORTS; port++) {
+      if (host.ports[port].chosen)
+         retro_set_controller_port_device(port, host.ports[port].device);
+      else if (port < 2)
+         retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+   }
    host.frame_count = 0;
    host.audio_frames = 0;
    host.audio_overflowed = 0;
@@ -1528,6 +1549,7 @@ RL_API void rl_deinit(void)
    memset(&host.disc, 0, sizeof(host.disc));
    host.keyboard_event = NULL;
    host.debug.get_proc_address = NULL;
+   keep_port_kinds(NULL);
    /* What a core says as it starts, it says again when it starts again. */
    host.pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
    while (host.content_count)
@@ -1687,6 +1709,60 @@ RL_API void rl_set_input(unsigned port, uint32_t buttons)
 {
    if (port < RL_MAX_PORTS)
       host.input_next[port] = buttons;
+}
+
+/* Keeps the kinds of controller the core offers, in place of those it gave
+ * before. The list ends at the port with no kinds. */
+static void keep_port_kinds(const struct retro_controller_info *info)
+{
+   unsigned port, i;
+   for (port = 0; port < RL_MAX_PORTS; port++) {
+      struct rl_port *p = &host.ports[port];
+      for (i = 0; i < p->kind_count; i++)
+         free(p->kinds[i].name);
+      free(p->kinds);
+      p->kinds = NULL;
+      p->kind_count = 0;
+   }
+   for (port = 0; info && port < RL_MAX_PORTS && info[port].types; port++) {
+      struct rl_port *p = &host.ports[port];
+      p->kinds = (struct rl_port_kind *)calloc(info[port].num_types ? info[port].num_types : 1, sizeof(*p->kinds));
+      for (i = 0; p->kinds && i < info[port].num_types; i++) {
+         /* One with no name is the end mark some cores count among the kinds. */
+         char *name = copy_string(info[port].types[i].desc);
+         if (!name)
+            continue;
+         p->kinds[p->kind_count].id = info[port].types[i].id;
+         p->kinds[p->kind_count].name = name;
+         p->kind_count++;
+      }
+   }
+}
+
+RL_API int rl_set_port_device(unsigned port, unsigned device)
+{
+   if (port >= RL_MAX_PORTS)
+      return 0;
+   host.ports[port].chosen = true;
+   host.ports[port].device = device;
+   if (host.game_loaded)
+      retro_set_controller_port_device(port, device);
+   return 1;
+}
+
+RL_API unsigned rl_port_kind_count(unsigned port)
+{
+   return port < RL_MAX_PORTS ? host.ports[port].kind_count : 0;
+}
+
+RL_API unsigned rl_port_kind_device(unsigned port, unsigned index)
+{
+   return index < rl_port_kind_count(port) ? host.ports[port].kinds[index].id : 0;
+}
+
+RL_API const char *rl_port_kind_name(unsigned port, unsigned index)
+{
+   return index < rl_port_kind_count(port) ? host.ports[port].kinds[index].name : NULL;
 }
 
 RL_API void rl_set_analog(unsigned port, unsigned stick, int x, int y)

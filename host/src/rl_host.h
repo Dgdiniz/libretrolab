@@ -104,6 +104,23 @@ void rl_set_input(unsigned port, uint32_t buttons);
  * (RETRO_DEVICE_INDEX_ANALOG_BUTTON). Latched at the start of each frame. */
 void rl_set_analog(unsigned port, unsigned stick, int x, int y);
 
+/* What is plugged into a port: `device` is the number of one of the kinds the
+ * core offers there (rl_port_kind_device), or one of libretro's own
+ * (RETRO_DEVICE_*). Until it is called a port has what every game starts with
+ * under this host: a RetroPad on ports 0 and 1, and on the others whatever the
+ * core puts there by itself. It holds for the games that load after; a game
+ * that is running is told at once, as when a player changes the controller of
+ * a console that is on. Returns 1, or 0 for a port the host does not have. */
+int rl_set_port_device(unsigned port, unsigned device);
+
+/* The kinds of controller the core offers for a port, in its own order: how
+ * many, the number of one for rl_set_port_device, and its name. A core gives
+ * them as it starts or as it loads a game, or not at all: 0 then. The name is
+ * valid until the core gives them again or ends. */
+unsigned rl_port_kind_count(unsigned port);
+unsigned rl_port_kind_device(unsigned port, unsigned index);
+const char *rl_port_kind_name(unsigned port, unsigned index);
+
 /* A key of the keyboard pressed (`down` 1) or let go (`down` 0): `keycode` a
  * RETROK_ code, `character` the character it types as UTF-32 (0 for none),
  * `modifiers` the RETROKMOD_ bits held. The keys' state is latched at the

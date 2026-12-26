@@ -270,6 +270,7 @@ says so: a page that follows them reads them again after each frame.
 |---|---|
 | `void rl_set_input(unsigned port, uint32_t buttons)` | the buttons held on a port, one bit each, from bit 0 up: B, Y, Select, Start, up, down, left, right, A, X, L, R, L2, R2, L3, R3 (libretro's order, `RETRO_DEVICE_ID_JOYPAD_*`) |
 | `void rl_set_analog(unsigned port, unsigned stick, int x, int y)` | where a stick of a port is: `stick` 0 the left, 1 the right; `x` and `y` from -32768 to 32767, right and down positive. A number past those is cut to them |
+| `int rl_set_port_device(unsigned port, unsigned device)` | what is plugged into a port: the number of one of the kinds the core offers there, or one of libretro's own (`RETRO_DEVICE_*`). It returns 0 for a port the host does not have |
 | `void rl_set_key(unsigned keycode, int down, uint32_t character, unsigned modifiers)` | a key pressed (`down` 1) or let go (0): its `RETROK_` code, the character it types as UTF-32 (0 for none), and the `RETROKMOD_` bits held |
 | `void rl_move_mouse(int dx, int dy)` | adds a motion of the mouse, in pixels, right and down positive |
 | `void rl_set_mouse_buttons(uint32_t buttons)` | the mouse buttons held: 1 the left, 2 the right, 4 the middle, 8 the fourth, 16 the fifth |
@@ -293,7 +294,19 @@ says so: a page that follows them reads them again after each frame.
   past those of its edges: the core reads the edge it went past, and no
   press.
 - As a game loads, a RetroPad, libretro's standard pad, is plugged into ports
-  0 and 1.
+  0 and 1, and the other ports are left as the core has them. What
+  `rl_set_port_device` named for a port takes the place of that, for every
+  game that loads after; a game that is running is told at once.
+
+A core may offer more than one kind of controller for a port: the pad with two
+sticks a console gained later, a mouse, a wheel. It names them as it starts or
+as it loads a game.
+
+| Function | Returns |
+|---|---|
+| `unsigned rl_port_kind_count(unsigned port)` | how many kinds the core offers for a port; 0 when it named none |
+| `unsigned rl_port_kind_device(unsigned port, unsigned index)` | the number of one, for `rl_set_port_device` |
+| `const char *rl_port_kind_name(unsigned port, unsigned index)` | its name, valid until the core names them again or ends |
 
 ## Options
 
@@ -450,7 +463,7 @@ loaded, which one is in, and `rl_disc_swap` changes it.
 | a context of the graphics card | OpenGL ES 3.0, on a canvas that was offered, asked for no later than as the game loads. No Vulkan, no Direct3D, no context shared with another thread |
 | a turn, a size, a shape, a rate | takes them, as the game loads or while it runs. A size changed alone (`SET_GEOMETRY`) leaves the largest one as it was, unless it names a larger one |
 | options | takes the original list (`SET_VARIABLES`), tells a core that asks that it knows no newer form, and declines the newer ones |
-| input | gives a port's buttons as one mask, 8 ports, the devices above, and takes a keyboard callback |
+| input | gives a port's buttons as one mask, 8 ports, the devices above, takes a keyboard callback, and keeps the kinds of controller the core offers |
 | whether output is wanted, what becomes of a frame, what a state is for | what the page said (`netplay.md`). Fast-forwarding: always no |
 | the calendar clock | gives it once the page set a start time |
 | the system, assets and save folders | gives those the page named. libretro's own file interface is declined |
@@ -458,7 +471,7 @@ loaded, which one is in, and `rl_disc_swap` changes it.
 | discs | takes the basic and the extended interface |
 | messages, log lines, the end of the game | takes them |
 | a memory map, extensions of its own | takes them (`debug.md`) |
-| descriptions of its input, controllers and subsystems, starting with no game, a performance level, achievements, the quirks of its states, which options to show, a least audio latency | accepts them and does nothing with them |
+| descriptions of its input and subsystems, starting with no game, a performance level, achievements, the quirks of its states, which options to show, a least audio latency | accepts them and does nothing with them |
 | rumble, a camera, sensors, a microphone, a location, lights, performance counters, the user's name and language, a frame buffer of the frontend's, sound by callback or as floats, a network or a cable, states that stay inside the core, memory to run generated code from, and a few more | declines: the core runs without |
 | anything else | declines, and notes it as unknown |
 

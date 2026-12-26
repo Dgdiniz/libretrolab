@@ -250,6 +250,25 @@ export class HostedCore {
   }
 
   /**
+   * Plugs a controller into a port: the `device` of one of its kinds
+   * (`portKinds`), or one of libretro's own numbers. A game that is running is
+   * told at once, and those that load after start with it. Whether the host has
+   * the port.
+   */
+  setPortDevice(port, device) {
+    return !!this.module._rl_set_port_device(port, device)
+  }
+
+  /** The kinds of controller the core offers for a port, each `{ device, name }`; none when it names none. */
+  portKinds(port) {
+    const m = this.module
+    return Array.from({ length: m._rl_port_kind_count(port) }, (_, index) => ({
+      device: m._rl_port_kind_device(port, index),
+      name: m.UTF8ToString(m._rl_port_kind_name(port, index)),
+    }))
+  }
+
+  /**
    * A key pressed or let go: a RETROK_ code, the character it types (a string
    * or a code point; 0 for none) and the RETROKMOD_ bits held. The core sees
    * it from the next frame on.

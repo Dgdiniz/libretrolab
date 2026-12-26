@@ -24,7 +24,7 @@ const A = {
   lastModifiers: 33, keyEventFrame: 34, mouseX: 35, mouseY: 36, mouseButtons: 37, mouseWheel: 38,
   mousePort1X: 39, analogLeftX: 40, analogRightY: 41, analogButtonA: 42, pointerX: 43, pointerY: 44,
   pointerPressed: 45, pointerTouches: 46, pointerOutside: 47, endTaken: 48, noPointer: 49,
-  cardTaken: 50, contextResets: 51, contextDestroys: 52, count: 53,
+  cardTaken: 50, contextResets: 51, contextDestroys: 52, port0: 53, port1: 54, port2: 55, count: 56,
 }
 const SYSTEM_RAM = 2
 const EXPERIMENTAL = 0x10000
@@ -461,6 +461,8 @@ test('a picture the core draws on its side is handed turned upright, the turns i
 
 // libretro's device numbers, key codes and modifier bits.
 const DEVICE = { joypad: 1, mouse: 2, keyboard: 3, analog: 5, pointer: 6 }
+// RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1): a kind of its own of the probe core.
+const PAD_WITH_STICKS = ((1 + 1) << 8) | 5
 const RETROK_A = 97
 const RETROK_LSHIFT = 304
 const RETROKMOD_SHIFT = 1
@@ -580,6 +582,44 @@ test('a stick reads from the frame after it is set, on its own port, and a held 
   a = answersOf(core)
   assert.equal(a.signed(A.analogLeftX), 32767)
   assert.equal(a.signed(A.analogButtonA), 0)
+})
+
+test('the kinds of controller a core offers are kept by port, with no end mark among them', async () => {
+  const core = await boot()
+  assert.deepEqual(core.portKinds(0), [
+    { device: DEVICE.joypad, name: 'Pad' },
+    { device: PAD_WITH_STICKS, name: 'Pad with sticks' },
+  ])
+  assert.deepEqual(core.portKinds(1), [{ device: DEVICE.joypad, name: 'Pad' }])
+  assert.deepEqual(core.portKinds(2), [])
+  assert.deepEqual(core.portKinds(8), [], 'a port the host does not have')
+  assert.equal(core.module._rl_port_kind_device(0, 2), 0)
+  assert.equal(core.module._rl_port_kind_name(0, 2), 0)
+})
+
+test('a game starts with a pad on its first two ports, and with what was plugged in before it loaded', async () => {
+  const core = await boot()
+  /** What the core was told of a port: a device's number, or null when it was told nothing. */
+  const plugged = (port) => (answersOf(core).value(A.port0 + port) || 0) - 1
+  assert.deepEqual([plugged(0), plugged(1), plugged(2)], [DEVICE.joypad, DEVICE.joypad, -1])
+
+  assert.equal(core.setPortDevice(0, PAD_WITH_STICKS), true)
+  assert.equal(plugged(0), PAD_WITH_STICKS, 'a running game is told at once')
+  assert.equal(core.setPortDevice(8, DEVICE.joypad), false, 'a port the host does not have')
+
+  core.module._rl_unload_game()
+  core.setPortDevice(2, DEVICE.joypad)
+  loadAnother(core, new Uint8Array([1, 2, 3, 4]))
+  assert.deepEqual([plugged(0), plugged(1), plugged(2)], [PAD_WITH_STICKS, DEVICE.joypad, DEVICE.joypad])
+})
+
+test('a core that ends takes its kinds of controller with it, and gives them again as it starts', async () => {
+  const core = await boot()
+  const m = core.module
+  m._rl_deinit()
+  assert.equal(m._rl_port_kind_count(0), 0)
+  assert.equal(m._rl_init(), 1)
+  assert.equal(m._rl_port_kind_count(0), 2)
 })
 
 /** A game that shows a message and asks to be ended on a frame, 0 being as it loads. */
